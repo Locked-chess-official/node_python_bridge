@@ -2,7 +2,7 @@
   "targets": [
     {
       "target_name": "pybridge",
-      "sources": [ "src/addon.cc", "src/pywrapper.cc" ],
+      "sources": [ "src/pybridge.cc", "src/pywrapper.cc" ],
       "include_dirs": [
         "C:\\Users\\hh180\\AppData\\Local\\Programs\\Python\\Python314\\include",
         "<(DEPTH)/node_modules/node-addon-api",
