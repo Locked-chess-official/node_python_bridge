@@ -7,8 +7,6 @@ PyBridge::PyBridge() : next_handle_(1) {
     if (!Py_IsInitialized()) {
         Py_Initialize();
     }
-    // 如果需要线程支持：初始化线程支持（PyEval_InitThreads 可安全重复调用）
-    PyEval_InitThreads();
 }
 
 PyBridge::~PyBridge() {

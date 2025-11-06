@@ -4,12 +4,12 @@
       "target_name": "pybridge",
       "sources": [ "src/pybridge.cc", "src/pywrapper.cc" ],
       "include_dirs": [
-        "<!@(python src/get_python_config.py include)",
+        "<!(python src/get_python_config.py include)",
         "<(DEPTH)/node_modules/node-addon-api",
         "<(DEPTH)/include"
       ],
       "libraries": [
-        "<!@(python src/get_python_config.py lib)"
+        "<!(python src/get_python_config.py lib)"
       ],
       "cflags!": [ "-fno-exceptions" ],
       "cflags_cc!": [ "-fno-exceptions" ],

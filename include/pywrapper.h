@@ -9,11 +9,11 @@
 #include <memory>
 
 /*
-  一个非常小的 CPython 封装，负责初始化 Python、执行代码、
-  将 PyObject 转换为基本 C++/JSON-like 类型（示例），以及管理 object handles。
+  a simple C++ wrapper around Python C API to manage PyObject* handles
+  and provide basic interop functions.
 */
 
-using py_handle_t = long; // 简单 handle 类型
+using py_handle_t = long;
 
 struct PyObjectHandle {
     PyObject* obj;
@@ -33,23 +33,23 @@ public:
     PyBridge();
     ~PyBridge();
 
-    // 执行代码，返回局部命名空间 dict (new ref)
+    // run Python code from string, return locals dict (new ref)
     PyObject* run_code_get_locals(const std::string& code, const std::string& filename="");
 
-    // 从模块/locals 中获取所有顶级名字 => 返回字典对象（new ref）
+    // get top-level objects from locals dict (new ref)
     PyObject* get_top_level_objects(PyObject* locals_dict);
 
-    // 把 pyobj 注册为 handle 并返回 handle id（并增引用）
+    // register PyObject* and return handle
     py_handle_t register_object(PyObject* pyobj);
 
-    // 根据 handle 获取 PyObject*（借用引用）
+    // get PyObject* from handle
     PyObject* get_object(py_handle_t h);
 
-    // 释放 handle（释放引用）
+    // release object handle
     void release_object(py_handle_t h);
 
-    // helper: 把 PyObject* 转成 JSON-like strings / types （用于基本类型）
-    bool py_to_basic(PyObject* obj, /*out*/ std::string& out); // 把基本类型序列化为 JSON string（示例）
+    // help function: convert basic Python types to JSON string
+    bool py_to_basic(PyObject* obj, /*out*/ std::string& out);
 private:
     std::unordered_map<py_handle_t, std::unique_ptr<PyObjectHandle>> handles_;
     py_handle_t next_handle_;
