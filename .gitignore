@@ -4,3 +4,10 @@ build/*
 .vscode/*
 node_modules/*
 package-lock.json
+dist/*
+*.pyc
+*.egg_info
+*.egg-info
+__pycache__/*
+.idea/*
+.venv/*
