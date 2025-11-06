@@ -1,0 +1,12 @@
+{
+  "name": "pybridge-demo",
+  "version": "0.0.1",
+  "gypfile": true,
+  "dependencies": {
+    "node-addon-api": "^6.0.0"
+  },
+  "scripts": {
+    "install": "node-gyp rebuild",
+    "test": "node test/run_demo.js"
+  }
+}

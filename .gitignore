@@ -1,0 +1,6 @@
+build/*
+nodewrapper.obj
+nodewrapper.nativecodeanalysis.xml
+.vscode/*
+node_modules/*
+package-lock.json
