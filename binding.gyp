@@ -4,12 +4,12 @@
       "target_name": "pybridge",
       "sources": [ "src/pybridge.cc", "src/pywrapper.cc" ],
       "include_dirs": [
-        "C:\\Users\\hh180\\AppData\\Local\\Programs\\Python\\Python314\\include",
+        "<!@(python src/get_python_config.py include)",
         "<(DEPTH)/node_modules/node-addon-api",
         "<(DEPTH)/include"
       ],
       "libraries": [
-        "C:\\Users\\hh180\\AppData\\Local\\Programs\\Python\\Python314\\libs\\python314"
+        "<!@(python src/get_python_config.py lib)"
       ],
       "cflags!": [ "-fno-exceptions" ],
       "cflags_cc!": [ "-fno-exceptions" ],
