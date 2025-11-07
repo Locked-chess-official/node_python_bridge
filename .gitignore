@@ -12,3 +12,6 @@ __pycache__/*
 .idea/*
 .venv/*
 .pytest_cache/*
+*.pyd
+*.so
+*.a
