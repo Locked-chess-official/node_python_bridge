@@ -46,7 +46,7 @@ def get_node_headers():
             version_dir = cache_path / node_version[1:]
             include_dir = version_dir / "include" / "node"
             lib_candidates = [
-                version_dir / "x64" / "node.lib",
+                version_dir / "x64" / "node.lib" if python_size == 64 else
                 version_dir / "x86" / "node.lib",
             ]
             static_build = True
