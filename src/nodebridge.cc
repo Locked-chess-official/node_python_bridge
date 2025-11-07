@@ -2,10 +2,6 @@
 #include "nodewrapper.h"
 #include <iostream>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 static NodeBridge *g_bridge = nullptr;
 
 struct PyNodeObject {
@@ -202,7 +198,3 @@ PyMODINIT_FUNC PyInit_nodebridge(void) {
     PyModule_AddObject(m, "NodeObject", (PyObject*)&PyNode_Type);
     return m;
 }
-
-#ifdef __cplusplus
-}
-#endif
