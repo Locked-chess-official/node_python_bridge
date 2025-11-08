@@ -35,6 +35,42 @@ def get_node_config():
 
 def get_node_headers():
     """Get Node.js headers and library information."""
+    if os.environ.get('NODE_SOURCE_DIR'):
+        node_source_dir = Path(os.environ['NODE_SOURCE_DIR'])
+        if not node_source_dir.exists():
+            raise FileNotFoundError(f"NODE_SOURCE_DIR '{node_source_dir}' does not exist.")
+        node_include = node_source_dir / "src"
+        v8_include = node_source_dir / "deps" / "v8" / "include"
+        uv_include = node_source_dir / "deps" / "uv" / "include"
+        release_output = node_source_dir / "out" / "Release"
+        debug_output = node_source_dir / "out" / "Debug"
+        if not release_output.exists() and not debug_output.exists():
+            raise FileNotFoundError("Cannot find Node.js build output. Make sure you have built Node.js.")
+        elif release_output.exists():
+            node_lib = release_output / ("libnode.lib" if sys.platform == 'win32' else "libnode.a")
+        else:
+            node_lib = debug_output / ("libnode.lib" if sys.platform == 'win32' else "libnode.a")
+        v8_header = v8_include / "v8.h"
+        uv_header = uv_include / "uv.h"
+        node_header = node_include / "node.h"
+        for header in [v8_header, uv_header, node_header]:
+            if not header.exists():
+                raise FileNotFoundError(f"Missing required header: {header}")
+        return {
+            'os_name': sys.platform,
+            "headers": {
+                'include': [
+                    str(node_include),
+                    str(v8_include),
+                    str(uv_include)
+                ],
+                'node.h': str(node_header),
+                'v8.h': str(v8_header),
+                'uv.h': str(uv_header),
+                'libnode': str(node_lib),
+                'static_build': True
+            }
+        }
     try:
         node_version = subprocess.check_output(['node', '--version']).decode().strip()
     except Exception:
@@ -78,7 +114,7 @@ def get_node_headers():
             lib_path = next((p for p in search_candidates if p.exists()), Path(node_lib_file))
 
     headers = {
-        'include': str(include_dir),
+        'include': [str(include_dir)],
         'node.h': str(include_dir / 'node.h'),
         'v8.h': str(include_dir / 'v8.h'),
         'uv.h': str(include_dir / 'uv.h'),

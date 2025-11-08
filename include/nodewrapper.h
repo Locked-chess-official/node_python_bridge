@@ -10,34 +10,16 @@
 #include <unordered_map>
 #include <memory>
 #include <uv.h>
+#include <mutex>
 
 using node_handle_t = long;
 
 struct NodeObjectHandle {
-    v8::Persistent<v8::Value> handle;
+    NodeObjectHandle(v8::Isolate* iso, v8::Local<v8::Value> val);
+    ~NodeObjectHandle();
+    v8::Local<v8::Value> Get();
     v8::Isolate* isolate;
-    
-    NodeObjectHandle(v8::Isolate* iso, v8::Local<v8::Value> obj) 
-        : isolate(iso) {
-        handle.Reset(iso, obj);
-    }
-    
-    ~NodeObjectHandle() {
-        handle.Reset();
-    }
-    
-    NodeObjectHandle(const NodeObjectHandle&) = delete;
-    NodeObjectHandle& operator=(const NodeObjectHandle&) = delete;
-    NodeObjectHandle(NodeObjectHandle&& other) noexcept 
-        : isolate(other.isolate) {
-        handle.Reset(other.isolate, other.handle);
-        other.handle.Reset();
-        other.isolate = nullptr;
-    }
-    
-    v8::Local<v8::Value> Get() {
-        return handle.Get(isolate);
-    }
+    v8::Global<v8::Value> value;
 };
 
 class NodeBridge {
@@ -70,15 +52,22 @@ public:
     bool ValueToNumber(v8::Local<v8::Value> value, double& out);
 
     // make C++ string to V8 value
-    v8::Isolate* GetIsolate() { return isolate_; }
+    v8::Isolate* GetIsolate();
+
+    v8::Local<v8::Context> GetContext();
+
+    bool InitializeIfNeeded();
 
 private:
     v8::Isolate* isolate_;
     v8::Global<v8::Context> context_;
-    std::unique_ptr<node::ArrayBufferAllocator> array_buffer_allocator_;
+    std::unique_ptr<v8::ArrayBuffer::Allocator> array_buffer_allocator_;
     std::unordered_map<node_handle_t, std::unique_ptr<NodeObjectHandle>> handles_;
     node_handle_t next_handle_;
     uv_loop_t* loop_;
+    std::unique_ptr<v8::Platform> platform_;
+    std::mutex init_mutex_;
+    bool v8_initialized_;
 };
 
 
