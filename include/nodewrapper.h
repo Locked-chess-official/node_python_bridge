@@ -27,9 +27,6 @@ public:
     NodeBridge();
     ~NodeBridge();
 
-    // initialize V8 and create context
-    bool Initialize(const std::string& script_path);
-
     // run JavaScript code from string, return result
     v8::Local<v8::Value> RunScript(const std::string& code);
 
