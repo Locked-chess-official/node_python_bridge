@@ -49,7 +49,7 @@ def build_windows():
         raise RuntimeError(f"无法识别的 Node.js 库文件: {node_lib}")
     command = f"""\
 cl /std:c++20 /Zc:__cplusplus /LD /MD /EHsc {PYTHON_DEBUG} /I "{node_include}" /I "{PYTHON_INCLUDE_DIR}" \
-    /I ""include /Fe:nodebridge{PYTHON_ABI} src/nodebridge.cc src/nodewrapper.cc \
+    /I ""include /Fe:"src\\nodebridge\\nodebridge{PYTHON_ABI}" src/nodebridge.cc src/nodewrapper.cc \
     "{node_lib}" "{PYTHON_LIB_DIR + '\\' + PYTHON_LIB_FILE}" "{v8_platform_lib}" /link /DLL 
     """
     subprocess.run(shlex.split(command), env=env)
