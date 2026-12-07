@@ -1,0 +1,121 @@
+# Reusable workflow: obtain a SHARED Windows Node.js (libnode.dll) and publish a trimmed
+# tree (headers + config.gypi + out/Release/libnode.{dll,lib}) as artifact `libnode-windows`,
+# which setup.py consumes through NODE_SOURCE_DIR.
+#
+# Only Windows needs this: Node.js ships no libnode.dll, whereas Linux/macOS use the
+# system libnode (Debian libnode-dev / Homebrew `node`), see tests.yml / wheels.yml.
+#
+# Two ways to get the DLL:
+#   1. prebuilt  -- default: download libnode-win-<arch>.zip from a release of
+#                   Locked-chess-official/windows_node_build (default tag v26.14.0) and
+#                   check its .sha256 sidecar. Override with prebuilt_url / prebuilt_repo /
+#                   prebuilt_tag, or the repo variables NODEBRIDGE_LIBNODE_REPO / _TAG.
+#                   Set use_prebuilt=false to force the source fallback.
+#   2. fallback  -- build Node.js from source with `vcbuild.bat release <arch> dll` (1-2 h),
+#                   cached per node_ref + arch.
+name: libnode-windows
+
+on:
+  workflow_call:
+    inputs:
+      node_ref:
+        description: Node.js git tag for the source build (fallback)
+        type: string
+        default: v24.11.1
+      prebuilt_url:
+        description: URL of a prebuilt trimmed-tree archive (.zip/.tar.gz); empty = not used
+        type: string
+        default: ""
+      arch:
+        description: "Windows architecture: x64 | x86 (Node.js <= 22) | arm64"
+        type: string
+        default: x64
+      prebuilt_repo:
+        description: owner/name of the repo whose release hosts libnode-win-<arch>.zip
+        type: string
+        default: "Locked-chess-official/windows_node_build"
+      prebuilt_tag:
+        description: release tag in prebuilt_repo (v26.14.0 or 26.14.0; "latest" = newest finished release)
+        type: string
+        default: "v26.14.0"
+      prebuilt_sha256:
+        description: optional sha256 of the archive (default = published <asset>.sha256 sidecar)
+        type: string
+        default: ""
+      use_prebuilt:
+        description: download a prebuilt tree (true) or build Node.js from source (false)
+        type: boolean
+        default: true
+
+jobs:
+  windows:
+    runs-on: ${{ inputs.arch == 'arm64' && 'windows-11-arm' || 'windows-2022' }}
+    env:
+      ARCH: ${{ inputs.arch }}
+      USE_PREBUILT: ${{ inputs.use_prebuilt && (inputs.prebuilt_url != '' || inputs.prebuilt_repo != '') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # ---- 1. prebuilt -------------------------------------------------------
+      - uses: actions/setup-python@v5
+        if: env.USE_PREBUILT == 'true'
+        with:
+          python-version: "3.12"
+      - name: Fetch prebuilt libnode
+        if: env.USE_PREBUILT == 'true'
+        shell: pwsh
+        env:
+          NODEBRIDGE_LIBNODE_URL: ${{ inputs.prebuilt_url }}
+          NODEBRIDGE_LIBNODE_REPO: ${{ inputs.prebuilt_repo }}
+          NODEBRIDGE_LIBNODE_TAG: ${{ inputs.prebuilt_tag }}
+          NODEBRIDGE_LIBNODE_SHA256: ${{ inputs.prebuilt_sha256 }}
+          NODEBRIDGE_LIBNODE_ARCH: ${{ inputs.arch }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $root = python tools/fetch_libnode.py --dest "$env:RUNNER_TEMP\libnode-prebuilt"
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item -Recurse -Force "$root" libnode
+          Get-ChildItem libnode\out\Release
+
+      # ---- 2. source build (fallback) -----------------------------------------
+      - id: cache
+        if: env.USE_PREBUILT != 'true'
+        uses: actions/cache@v4
+        with:
+          path: libnode
+          key: libnode-windows-${{ inputs.arch }}-${{ inputs.node_ref }}-v2
+
+      - name: Build Node.js as a DLL
+        if: env.USE_PREBUILT != 'true' && steps.cache.outputs.cache-hit != 'true'
+        shell: cmd
+        env:
+          NODE_REF: ${{ inputs.node_ref }}
+        run: |
+          rem NASM is only needed for x64/x86 (goto: %PATH% contains ")" and would break a ( ) block)
+          if /I "%ARCH%"=="arm64" goto nasm_done
+          choco install nasm -y --no-progress || exit /b 1
+          set "PATH=%PATH%;C:\Program Files\NASM"
+          :nasm_done
+          git clone --depth 1 --branch %NODE_REF% https://github.com/nodejs/node node-src || exit /b 1
+          cd node-src
+          call vcbuild.bat release %ARCH% dll || exit /b 1
+
+      - name: Trim (headers + config.gypi + libnode + npm)
+        if: env.USE_PREBUILT != 'true' && steps.cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $s = "node-src"; $d = "libnode"
+          robocopy "$s\src" "$d\src" *.h /S /NFL /NDL /NJH /NJS; if ($LASTEXITCODE -ge 8) { exit 1 }
+          robocopy "$s\deps\v8\include" "$d\deps\v8\include" /S /NFL /NDL /NJH /NJS; if ($LASTEXITCODE -ge 8) { exit 1 }
+          robocopy "$s\deps\uv\include" "$d\deps\uv\include" /S /NFL /NDL /NJH /NJS; if ($LASTEXITCODE -ge 8) { exit 1 }
+          robocopy "$s\deps\npm" "$d\deps\npm" /S /NFL /NDL /NJH /NJS; if ($LASTEXITCODE -ge 8) { exit 1 }
+          New-Item -ItemType Directory -Force "$d\out\Release" | Out-Null
+          Copy-Item "$s\config.gypi" "$d\"
+          Copy-Item "$s\out\Release\libnode.dll", "$s\out\Release\libnode.lib" "$d\out\Release\"
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libnode-windows
+          path: libnode
+          retention-days: 3

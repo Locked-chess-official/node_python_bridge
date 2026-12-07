@@ -1,0 +1,12 @@
+# Everything setup.py needs to build from an sdist.
+include README.md pyproject.toml setup.py compile.py
+include find_node.py get_python_config.py
+include tools/*.py
+recursive-include include *.h
+include src/*.cc
+recursive-include src/js *.js
+recursive-include third_party/acorn *
+include src/nodebridge/*.pyi src/nodebridge/py.typed
+# build artifacts / dev links never go into the sdist
+global-exclude *.pyd *.dll *.lib *.exp *.obj *.so *.so.* *.dylib *.pdb
+exclude src/nodebridge/_node_runtime.py

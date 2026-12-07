@@ -2,8 +2,21 @@
 #include <iostream>
 #include <sstream>
 #include <napi.h>
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 PyBridge::PyBridge() : next_handle_(1) {
+#ifndef _WIN32
+    // node dlopen()s this addon with RTLD_LOCAL, so libpython's symbols are not
+    // visible to the C extension modules Python loads later (math, _decimal,
+    // _ctypes, ... are not linked against libpython on Linux) -> "undefined
+    // symbol: PyExc_ValueError". Promote libpython to RTLD_GLOBAL first.
+    Dl_info info;
+    if (dladdr(reinterpret_cast<void*>(&Py_Initialize), &info) && info.dli_fname) {
+        dlopen(info.dli_fname, RTLD_NOW | RTLD_GLOBAL | RTLD_NOLOAD);
+    }
+#endif
     if (!Py_IsInitialized()) {
         Py_Initialize();
     }
@@ -27,7 +40,12 @@ PyObject* PyBridge::run_code_get_locals(const std::string& code, const std::stri
     PyObject* builtins = PyEval_GetBuiltins(); // borrowed
     PyDict_SetItemString(globals, "__builtins__", builtins);
 
-    PyObject* res = PyRun_StringFlags(code.c_str(), Py_file_input, globals, locals, nullptr);
+    // PyRun_StringFlags is not in the Limited API: compile, then evaluate.
+    PyObject* code_obj = Py_CompileString(code.c_str(),
+                                          filename.empty() ? "<string>" : filename.c_str(),
+                                          Py_file_input); // new ref
+    PyObject* res = code_obj ? PyEval_EvalCode(code_obj, globals, locals) : nullptr;
+    Py_XDECREF(code_obj);
     if (!res) {
         PyErr_Print();
         Py_XDECREF(res);
@@ -51,7 +69,7 @@ PyObject* PyBridge::get_top_level_objects(PyObject* locals_dict) {
     Py_ssize_t n = PyList_Size(keys);
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject* k = PyList_GetItem(keys, i); // borrowed
-        const char* name = PyUnicode_AsUTF8(k);
+        const char* name = PyUnicode_AsUTF8AndSize(k, nullptr);
         if (!name) continue;
         PyObject* v = PyDict_GetItem(locals_dict, k); // borrowed
         if (!v) continue;
@@ -100,7 +118,7 @@ bool PyBridge::py_to_basic(PyObject* obj, std::string& out) {
         out = ss.str();
         return true;
     } else if (PyUnicode_Check(obj)) {
-        const char* s = PyUnicode_AsUTF8(obj);
+        const char* s = PyUnicode_AsUTF8AndSize(obj, nullptr);
         if (!s) return false;
         // naive JSON string escape
         std::string esc;
@@ -135,7 +153,7 @@ bool PyBridge::py_to_basic(PyObject* obj, std::string& out) {
         bool first = true;
         while (PyDict_Next(obj, &pos, &key, &value)) {
             if (!PyUnicode_Check(key)) continue;
-            const char* k = PyUnicode_AsUTF8(key);
+            const char* k = PyUnicode_AsUTF8AndSize(key, nullptr);
             if (!k) continue;
             if (!first) ss << ",";
             first = false;

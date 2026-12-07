@@ -1,6 +1,5 @@
 #include <napi.h>
 #include "pywrapper.h"
-#include <iostream>
 
 static PyBridge *g_bridge = nullptr;
 
@@ -35,7 +34,7 @@ Napi::Value runPython(const Napi::CallbackInfo& info) {
 
     while (PyDict_Next(tops, &pos, &key, &value)) {
         if (!PyUnicode_Check(key)) continue;
-        const char* name = PyUnicode_AsUTF8(key);
+        const char* name = PyUnicode_AsUTF8AndSize(key, nullptr);
         // try to convert basic types to native JS if possible
         std::string basic;
         if (g_bridge->py_to_basic(value, basic)) {

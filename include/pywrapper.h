@@ -3,6 +3,12 @@
 #ifndef PYWRAPPER_H
 #define PYWRAPPER_H
 
+// The Node -> Python addon only uses the Python Limited API (stable ABI), so
+// one build works with every CPython >= 3.10. binding.gyp defines this too
+// (from get_python_config.py); keep the two in sync.
+#ifndef Py_LIMITED_API
+#define Py_LIMITED_API 0x030A0000
+#endif
 #include <Python.h>
 #include <string>
 #include <unordered_map>

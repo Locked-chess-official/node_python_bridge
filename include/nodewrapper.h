@@ -1,71 +1,118 @@
+// nodewrapper.h -- embedding Node.js (libnode) for the Python side.
+//
+// Design
+//   * One process-wide Node/V8 initialisation (node::InitializeOncePerProcess)
+//     providing a single node::MultiIsolatePlatform.
+//   * Every NodeInstance owns its own node::CommonEnvironmentSetup, i.e. its
+//     own v8::Isolate, v8::Context, uv event loop and node::Environment.
+//     -> code run on one instance always sees the same global namespace,
+//        different instances are fully isolated from each other.
+//   * Code is evaluated through a small JS bootstrap (src/js/bootstrap.js) that
+//     uses vm.runInThisContext + Node's default ESM loader, so `import()` and
+//     (after source transformation) static `import` statements work.
 #pragma once
 
 #ifndef NODEWRAPPER_H
 #define NODEWRAPPER_H
 
 #include <node.h>
-#include <node_object_wrap.h>
-#include <v8.h>
-#include <string>
-#include <unordered_map>
-#include <memory>
 #include <uv.h>
-#include <mutex>
+#include <v8.h>
 
-using node_handle_t = long;
+#include <memory>
+#include <string>
+#include <vector>
 
-struct NodeObjectHandle {
-    NodeObjectHandle(v8::Isolate* iso, v8::Local<v8::Value> val);
-    ~NodeObjectHandle();
-    v8::Local<v8::Value> Get();
-    v8::Isolate* isolate;
-    v8::Global<v8::Value> value;
+namespace nodebridge {
+
+// Initialise Node.js for this process (idempotent). Returns the shared
+// platform, or nullptr and fills *error.
+node::MultiIsolatePlatform* EnsureNodeProcess(std::string* error);
+
+// Result of anything that executes JavaScript.
+struct Outcome {
+  enum Status { kOk, kJSError, kTerminated, kInternalError };
+  Status status = kInternalError;
+  v8::Local<v8::Value> value;  // result (kOk) or thrown value (kJSError)
+  std::string message;         // for kTerminated / kInternalError
+  bool ok() const { return status == kOk; }
 };
 
-class NodeBridge {
-public:
-    NodeBridge();
-    ~NodeBridge();
+class NodeInstance {
+ public:
+  static std::unique_ptr<NodeInstance> Create(const std::string& base_dir,
+                                              const std::vector<std::string>& argv,
+                                              const std::vector<std::string>& exec_argv,
+                                              std::string* error);
+  ~NodeInstance();
 
-    // run JavaScript code from string, return result
-    v8::Local<v8::Value> RunScript(const std::string& code);
+  NodeInstance(const NodeInstance&) = delete;
+  NodeInstance& operator=(const NodeInstance&) = delete;
 
-    // get global property by name
-    v8::Local<v8::Value> GetGlobalProperty(const std::string& name);
+  // Locks and enters this instance's isolate + context. Every method below
+  // (except Close/alive) must be called while a Scope is alive.
+  class Scope {
+   public:
+    explicit Scope(NodeInstance* inst);
+    v8::Local<v8::Context> context() const { return context_; }
 
-    // register V8 object and return handle
-    node_handle_t RegisterObject(v8::Local<v8::Value> obj);
+   private:
+    v8::Locker locker_;
+    v8::Isolate::Scope isolate_scope_;
+    v8::HandleScope handle_scope_;
+    v8::Local<v8::Context> context_;
+    v8::Context::Scope context_scope_;
+  };
 
-    // get V8 object from handle
-    v8::Local<v8::Value> GetObject(node_handle_t h);
+  v8::Isolate* isolate() const { return isolate_; }
+  v8::Local<v8::Context> context() const;
+  bool alive() const { return setup_ != nullptr && !stopped_; }
+  int exit_code() const { return exit_code_; }
 
-    // release object handle
-    void ReleaseObject(node_handle_t h);
+  // Evaluate a chunk of JS (script or module syntax). Waits for top-level
+  // await / imports to finish. If await_result is true and the completion
+  // value is a promise, waits for it as well.
+  Outcome Run(const std::string& code, const std::string& filename, bool await_result);
 
-    // make V8 value to string
-    bool ValueToString(v8::Local<v8::Value> value, std::string& out);
+  // Call fn with receiver and args (inside a node::CallbackScope).
+  Outcome Call(v8::Local<v8::Value> fn, v8::Local<v8::Value> recv,
+               std::vector<v8::Local<v8::Value>>& args, bool await_result = false);
+  Outcome GetProperty(v8::Local<v8::Value> obj, v8::Local<v8::Value> key);
+  Outcome SetProperty(v8::Local<v8::Value> obj, v8::Local<v8::Value> key,
+                      v8::Local<v8::Value> value);
+  Outcome HasProperty(v8::Local<v8::Value> obj, v8::Local<v8::Value> key);
+  // Call bridge helper `name` (see bootstrap.js) with args.
+  Outcome CallHelper(const char* name, std::vector<v8::Local<v8::Value>> args,
+                     bool await_result = false);
+  // await a promise (or pass a non-promise through).
+  Outcome Await(v8::Local<v8::Value> value);
+  // Run the event loop until it has no more work (timers, I/O, ...).
+  // Unlike node::SpinEventLoop it does not emit 'beforeExit'/'exit'.
+  Outcome SpinEventLoop();
 
-    // make V8 value to number
-    bool ValueToNumber(v8::Local<v8::Value> value, double& out);
+  v8::Local<v8::Object> global() const;
+  v8::Local<v8::String> Str(const std::string& s) const;
 
-    // make C++ string to V8 value
-    v8::Isolate* GetIsolate();
+  // Tear down the environment (emits process 'exit'). Safe to call twice.
+  void Close();
 
-    v8::Local<v8::Context> GetContext();
+ private:
+  NodeInstance() = default;
+  template <typename F>
+  Outcome Invoke(F&& fn);
+  Outcome WaitForSettled(v8::Local<v8::Promise> promise);
+  Outcome UnpackSettled(v8::Local<v8::Value> settled);
+  Outcome CheckUncaught(Outcome outcome);
+  void DrainMicrotasks();
 
-    bool InitializeIfNeeded();
-
-private:
-    v8::Isolate* isolate_;
-    v8::Global<v8::Context> context_;
-    std::unique_ptr<v8::ArrayBuffer::Allocator> array_buffer_allocator_;
-    std::unordered_map<node_handle_t, std::unique_ptr<NodeObjectHandle>> handles_;
-    node_handle_t next_handle_;
-    uv_loop_t* loop_;
-    std::unique_ptr<v8::Platform> platform_;
-    std::mutex init_mutex_;
-    bool v8_initialized_;
+  std::unique_ptr<node::CommonEnvironmentSetup> setup_;
+  v8::Isolate* isolate_ = nullptr;
+  node::Environment* env_ = nullptr;
+  v8::Global<v8::Object> bridge_;
+  bool stopped_ = false;
+  int exit_code_ = 0;
 };
 
+}  // namespace nodebridge
 
-#endif // NODEWRAPPER_H
+#endif  // NODEWRAPPER_H

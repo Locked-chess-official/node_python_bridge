@@ -1,0 +1,8 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+# Packages are declared in setup.py (packages=["nodebridge"],
+# package_dir={"": "src"}, py_modules=[]). find_node.py and
+# get_python_config.py at the repo root are build-time helpers shipped only
+# in the sdist; they must not be installed as top-level modules.

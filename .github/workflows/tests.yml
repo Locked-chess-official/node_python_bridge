@@ -1,0 +1,193 @@
+# Test both directions of the bridge:
+#   nodebridge  -- Python calls Node (setup.py extension, test/test_interpreter.py, python -m nodebridge)
+#   pybridge    -- Node calls Python (node-gyp addon, test/run_demo.js + test/demo.py)
+#
+# libnode: Windows = built/fetched by libnode.yml; Linux = Debian's libnode-dev (container);
+# macOS = Homebrew's `node` (ships libnode.dylib). Only Windows needs a custom Node build.
+name: tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  libnode:
+    uses: ./.github/workflows/libnode.yml
+    with:
+      node_ref: v24.11.1
+      prebuilt_repo: ${{ vars.NODEBRIDGE_LIBNODE_REPO || 'Locked-chess-official/windows_node_build' }}
+      prebuilt_tag: ${{ vars.NODEBRIDGE_LIBNODE_TAG || 'v26.14.0' }}
+
+  nodebridge-windows:
+    name: nodebridge (windows, py${{ matrix.python }}, ${{ matrix.abi }})
+    needs: libnode
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        # auto = pick by the building Python: 3.10/3.11 -> cp310-abi3 (PyObject_HEAD),
+        # 3.12+ -> cp312-abi3 (PEP 697), 3.15t -> abi3t (PEP 803, GIL must stay disabled).
+        # abi3-310 on 3.14 = the cp310-abi3 module running on a newer interpreter.
+        include:
+          - { python: "3.10",  abi: auto }
+          - { python: "3.11",  abi: auto }
+          - { python: "3.12",  abi: auto }
+          - { python: "3.14",  abi: auto }
+          - { python: "3.14",  abi: abi3-310 }
+          - { python: "3.15",  abi: auto }
+          - { python: "3.15t", abi: auto }
+    env:
+      NODEBRIDGE_ABI: ${{ matrix.abi }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: libnode-windows
+          path: ${{ runner.temp }}/libnode
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4                 # provides npm for the `python -m nodebridge npm` test
+        with:
+          node-version: 24
+      - name: Build in place (link mode)
+        env:
+          NODE_SOURCE_DIR: ${{ runner.temp }}/libnode
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python compile.py
+      - run: python test/test_interpreter.py -v
+      - run: python test/test_main.py -v
+      - run: python python_test.py
+      - name: pip install . + smoke test outside the checkout
+        shell: bash
+        env:
+          NODE_SOURCE_DIR: ${{ runner.temp }}/libnode
+        run: |
+          set -eux
+          python -m pip install .
+          cd "$RUNNER_TEMP" && python "$GITHUB_WORKSPACE/.github/scripts/smoke.py"
+
+  nodebridge-linux:
+    name: nodebridge (linux, debian libnode, py${{ matrix.python }}, ${{ matrix.abi }})
+    runs-on: ubuntu-24.04
+    container: debian:trixie                       # libnode-dev = Node.js 20.19 (libnode.so.115)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.10",  abi: auto }         # -> cp310-abi3 (PyObject_HEAD)
+          - { python: "3.11",  abi: auto }
+          - { python: "3.12",  abi: auto }         # -> cp312-abi3 (PEP 697)
+          - { python: "3.14",  abi: auto }
+          - { python: "3.14",  abi: abi3-310 }     # cp310-abi3 module on a newer interpreter
+          - { python: "3.15",  abi: auto }
+          - { python: "3.15t", abi: auto }         # -> abi3t (PEP 803); GIL must stay disabled
+    env:
+      NODEBRIDGE_ABI: ${{ matrix.abi }}
+    steps:
+      - name: Install toolchain + libnode + uv
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential git ca-certificates curl libnode-dev
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+      - name: Build in place against the system libnode
+        run: |
+          set -eux
+          export PATH="$HOME/.local/bin:$PATH"
+          uv python install "${{ matrix.python }}"
+          uv venv -p "${{ matrix.python }}" /tmp/venv
+          uv pip install -p /tmp/venv/bin/python pip setuptools wheel
+          /tmp/venv/bin/python find_node.py
+          /tmp/venv/bin/python compile.py
+      - run: /tmp/venv/bin/python test/test_interpreter.py -v
+      - run: /tmp/venv/bin/python test/test_main.py -v
+      - run: /tmp/venv/bin/python python_test.py
+      - name: pip install . + smoke test outside the checkout
+        run: |
+          set -eux
+          export PATH="$HOME/.local/bin:$PATH"
+          uv pip install -p /tmp/venv/bin/python .
+          cd /tmp && /tmp/venv/bin/python "$GITHUB_WORKSPACE/.github/scripts/smoke.py"
+      - name: The abi3t module also loads on GIL-enabled 3.15
+        if: matrix.python == '3.15t'
+        run: |
+          set -eux
+          export PATH="$HOME/.local/bin:$PATH"
+          uv python install 3.15
+          uv venv -p 3.15 /tmp/venv-gil
+          /tmp/venv-gil/bin/python test/test_interpreter.py -v
+
+  nodebridge-macos:
+    name: nodebridge (macos, homebrew libnode, py${{ matrix.python }})
+    runs-on: macos-14
+    continue-on-error: true                        # experimental: untested on a real Mac so far
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12", "3.14"]   # 3.10 -> cp310-abi3, 3.12+ -> cp312-abi3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install Homebrew node (ships libnode.dylib + headers)
+        run: |
+          brew install node
+          ls "$(brew --prefix node)/lib" | grep -i libnode
+      - name: Build in place against the Homebrew libnode
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python find_node.py
+          python compile.py
+      - run: python test/test_interpreter.py -v
+      - run: python test/test_main.py -v
+      - run: python python_test.py
+      - name: pip install . + smoke test outside the checkout
+        run: |
+          set -eux
+          python -m pip install .
+          cd "$RUNNER_TEMP" && python "$GITHUB_WORKSPACE/.github/scripts/smoke.py"
+
+  pybridge:
+    name: pybridge (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.os == 'macos-14' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04, macos-14]
+        # 3.15t: get_python_config.py -> abi3t defines + python3t.lib / libpython3.15t
+        python: ["3.10", "3.14", "3.15t"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build addon (node-gyp, Python Limited API)
+        run: |
+          python get_python_config.py include
+          python get_python_config.py lib
+          npm install
+      - name: Show Python linkage
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux)   ldd build/Release/pybridge.node | grep -i python ;;
+            macOS)   otool -L build/Release/pybridge.node | grep -i python ;;
+            Windows) echo "expect python3.dll (python3t.dll for 3.15t; stable ABI)"; ;;
+          esac
+      - name: npm test (test/run_demo.js) + C extension modules inside embedded Python
+        shell: bash
+        run: |
+          # The embedded interpreter runs inside node: tell it where the Python it was linked against lives.
+          export PYTHONHOME="$(python -c 'import sys; print(sys.base_prefix)')"
+          npm test
+          node .github/scripts/pybridge_smoke.js

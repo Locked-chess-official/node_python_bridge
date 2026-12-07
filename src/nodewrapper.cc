@@ -1,252 +1,524 @@
-// nodewrapper.cc
+// nodewrapper.cc -- see include/nodewrapper.h for the design overview.
 #include "nodewrapper.h"
-#include "libplatform/libplatform.h"
-#include <v8.h>
-#include <iostream>
+
 #include <mutex>
-#include <cassert>
+#include <string>
+#include <utility>
 
-// ---------------- NodeObjectHandle ----------------
-// If this is already declared in your header, remove duplication.
-// This simple wrapper holds a v8::Global<v8::Value> and the isolate pointer.
-NodeObjectHandle::NodeObjectHandle(v8::Isolate* iso, v8::Local<v8::Value> val)
-    : isolate(iso) {
-    value.Reset(isolate, val);
-}
-v8::Local<v8::Value> NodeObjectHandle::Get() {
-    if (!isolate) return v8::Local<v8::Value>();
-    return value.Get(isolate);
-}
-NodeObjectHandle::~NodeObjectHandle() {
-    value.Reset();
-}
+// Generated at build time from src/js/bootstrap.js and third_party/acorn/*.js
+// (see tools/embed_js.py, invoked by setup.py).
+#include "nodebridge_js.h"
 
-// ---------------- NodeBridge ----------------
+namespace nodebridge {
 
-NodeBridge::NodeBridge()
-    : isolate_(nullptr),
-      next_handle_(1),
-      array_buffer_allocator_(nullptr),
-      platform_(nullptr),
-      v8_initialized_(false)
-{
-    // ctor intentionally does not initialize V8/isolate.
-}
+using v8::Context;
+using v8::EscapableHandleScope;
+using v8::Function;
+using v8::Isolate;
+using v8::Local;
+using v8::MaybeLocal;
+using v8::Object;
+using v8::Promise;
+using v8::String;
+using v8::TryCatch;
+using v8::Value;
 
-NodeBridge::~NodeBridge() {
-    // Ensure thread-safety on destroy if multiple threads might access (simple guard).
-    std::lock_guard<std::mutex> lk(init_mutex_);
+// ---------------------------------------------------------------------------
+// Process-wide initialisation
+// ---------------------------------------------------------------------------
+namespace {
+std::mutex g_init_mutex;
+std::shared_ptr<node::InitializationResult> g_init;
+std::string g_init_error;
+}  // namespace
 
-    // Release all JS handles first (Global handles should be removed while isolate still alive)
-    handles_.clear();
-
-    // Dispose isolate if created
-    if (isolate_) {
-        // Must enter isolate to dispose safely? Dispose can be called directly per V8 docs.
-        isolate_->Dispose();
-        isolate_ = nullptr;
+node::MultiIsolatePlatform* EnsureNodeProcess(std::string* error) {
+  std::lock_guard<std::mutex> lock(g_init_mutex);
+  if (!g_init && g_init_error.empty()) {
+    std::vector<std::string> args = {"python"};
+    // Python owns stdio and signal handling; NODE_OPTIONS is still honoured.
+    g_init = node::InitializeOncePerProcess(
+        args,
+        {node::ProcessInitializationFlags::kNoStdioInitialization,
+         node::ProcessInitializationFlags::kNoDefaultSignalHandling,
+         node::ProcessInitializationFlags::kNoPrintHelpOrVersionOutput});
+    if (g_init->early_return() || !g_init->errors().empty()) {
+      g_init_error = "node::InitializeOncePerProcess failed:";
+      for (const std::string& e : g_init->errors()) g_init_error += "\n  " + e;
+    } else if (g_init->platform() == nullptr) {
+      g_init_error = "node::InitializeOncePerProcess did not create a platform";
     }
-
-    // Dispose V8 and shutdown platform only if we initialized them
-    if (v8_initialized_) {
-        v8::V8::Dispose();
-        platform_.reset();
-        v8_initialized_ = false;
-    }
-
-    // release platform and allocator after shutdown
-    platform_.reset();
-    array_buffer_allocator_.reset();
+  }
+  if (!g_init_error.empty()) {
+    if (error) *error = g_init_error;
+    return nullptr;
+  }
+  return g_init->platform();
 }
 
-bool NodeBridge::InitializeIfNeeded() {
-    std::lock_guard<std::mutex> lk(init_mutex_);
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+namespace {
 
-    if (isolate_) return true; // already initialized (isolate created)
-
-    // Initialize platform and V8 once per process (but stored per-instance here).
-    if (!v8_initialized_) {
-        // Create platform and keep it alive in platform_ member.
-        platform_ = v8::platform::NewDefaultPlatform();
-        if (!platform_) {
-            std::cerr << "Failed to create V8 platform" << std::endl;
-            return false;
-        }
-        v8::V8::InitializePlatform(platform_.get());
-        v8::V8::Initialize();
-        v8_initialized_ = true;
-    }
-
-    // Create allocator and keep it alive as member
-    array_buffer_allocator_.reset(v8::ArrayBuffer::Allocator::NewDefaultAllocator());
-    if (!array_buffer_allocator_) {
-        std::cerr << "Failed to create ArrayBuffer::Allocator" << std::endl;
-        return false;
-    }
-
-    // Create isolate
-    v8::Isolate::CreateParams create_params;
-    create_params.array_buffer_allocator = array_buffer_allocator_.get();
-
-    isolate_ = v8::Isolate::New(create_params);
-    if (!isolate_) {
-        std::cerr << "Failed to create V8 isolate" << std::endl;
-        array_buffer_allocator_.reset();
-        return false;
-    }
-
-    // Create a context inside the isolate
-    {
-        v8::Isolate::Scope isolate_scope(isolate_);
-        v8::HandleScope handle_scope(isolate_);
-
-        v8::Local<v8::ObjectTemplate> global = v8::ObjectTemplate::New(isolate_);
-        v8::Local<v8::Context> ctx = v8::Context::New(isolate_, nullptr, global);
-        context_.Reset(isolate_, ctx);
-    }
-
-    return true;
+MaybeLocal<Function> CompileEmbedded(Local<Context> ctx, const unsigned char* data,
+                                     size_t len, const char* name,
+                                     std::vector<const char*> params) {
+  Isolate* iso = Isolate::GetCurrent();
+  Local<String> src;
+  if (!String::NewFromUtf8(iso, reinterpret_cast<const char*>(data),
+                           v8::NewStringType::kNormal, static_cast<int>(len))
+           .ToLocal(&src)) {
+    return {};
+  }
+#if V8_MAJOR_VERSION >= 12
+  v8::ScriptOrigin origin(String::NewFromUtf8(iso, name).ToLocalChecked());
+#else
+  v8::ScriptOrigin origin(iso, String::NewFromUtf8(iso, name).ToLocalChecked());
+#endif
+  v8::ScriptCompiler::Source source(src, origin);
+  std::vector<Local<String>> names;
+  for (const char* p : params) names.push_back(String::NewFromUtf8(iso, p).ToLocalChecked());
+  return v8::ScriptCompiler::CompileFunction(ctx, &source, names.size(), names.data(), 0,
+                                             nullptr);
 }
 
-v8::Isolate* NodeBridge::GetIsolate() {
-    return isolate_;
+// Evaluate a UMD bundle (acorn / acorn-walk) and return module.exports.
+MaybeLocal<Value> LoadUmd(Local<Context> ctx, const unsigned char* data, size_t len,
+                          const char* name) {
+  Isolate* iso = Isolate::GetCurrent();
+  Local<Function> fn;
+  if (!CompileEmbedded(ctx, data, len, name, {"module", "exports"}).ToLocal(&fn)) return {};
+  Local<Object> module = Object::New(iso);
+  Local<Object> exports = Object::New(iso);
+  Local<String> key = String::NewFromUtf8Literal(iso, "exports");
+  if (module->Set(ctx, key, exports).IsNothing()) return {};
+  Local<Value> argv[] = {module, exports};
+  if (fn->Call(ctx, v8::Undefined(iso), 2, argv).IsEmpty()) return {};
+  return module->Get(ctx, key);
 }
 
-v8::Local<v8::Context> NodeBridge::GetContext() {
-    if (!isolate_) return v8::Local<v8::Context>();
-    return context_.Get(isolate_);
+std::string ExceptionText(Isolate* iso, Local<Context> ctx, const TryCatch& tc) {
+  Local<Value> ex = tc.Exception();
+  if (ex.IsEmpty()) return "unknown error";
+  Local<Value> stack;
+  if (ex->IsObject() &&
+      ex.As<Object>()->Get(ctx, String::NewFromUtf8Literal(iso, "stack")).ToLocal(&stack) &&
+      stack->IsString()) {
+    return *String::Utf8Value(iso, stack);
+  }
+  String::Utf8Value s(iso, ex);
+  return *s ? *s : "unknown error";
 }
 
-v8::Local<v8::Value> NodeBridge::RunScript(const std::string& code) {
-    if (!InitializeIfNeeded()) {
-        std::cerr << "InitializeIfNeeded failed in RunScript" << std::endl;
-        return v8::Local<v8::Value>();
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// NodeInstance
+// ---------------------------------------------------------------------------
+NodeInstance::Scope::Scope(NodeInstance* inst)
+    : locker_(inst->isolate_),
+      isolate_scope_(inst->isolate_),
+      handle_scope_(inst->isolate_),
+      context_(inst->setup_->context()),
+      context_scope_(context_) {}
+
+std::unique_ptr<NodeInstance> NodeInstance::Create(const std::string& base_dir,
+                                                   const std::vector<std::string>& argv,
+                                                   const std::vector<std::string>& exec_argv,
+                                                   std::string* error) {
+  node::MultiIsolatePlatform* platform = EnsureNodeProcess(error);
+  if (!platform) return nullptr;
+
+  std::vector<std::string> args = {"python"};
+  args.insert(args.end(), argv.begin(), argv.end());
+  std::vector<std::string> errors;
+  // Not kOwnsProcessState: several environments live in this process and
+  // none of them may e.g. call the real exit() or change the process cwd.
+  auto flags = static_cast<node::EnvironmentFlags::Flags>(
+      node::EnvironmentFlags::kNoStartDebugSignalHandler);
+  std::unique_ptr<node::CommonEnvironmentSetup> setup =
+      node::CommonEnvironmentSetup::Create(platform, &errors, args, exec_argv, flags);
+  if (!setup) {
+    if (error) {
+      *error = "failed to create Node.js environment:";
+      for (const std::string& e : errors) *error += "\n  " + e;
     }
-    if (!isolate_) return v8::Local<v8::Value>();
+    return nullptr;
+  }
 
-    // Enter isolate + handle + context scopes
-    v8::Isolate::Scope isolate_scope(isolate_);
-    v8::HandleScope handle_scope(isolate_);
-    v8::Local<v8::Context> ctx = context_.Get(isolate_);
-    if (ctx.IsEmpty()) return v8::Local<v8::Value>();
-    v8::Context::Scope context_scope(ctx);
+  std::unique_ptr<NodeInstance> inst(new NodeInstance());
+  inst->setup_ = std::move(setup);
+  inst->isolate_ = inst->setup_->isolate();
+  inst->env_ = inst->setup_->env();
 
-    v8::TryCatch trycatch(isolate_);
+  NodeInstance* self = inst.get();
+  // process.exit() must only stop this environment, never the Python process.
+  node::SetProcessExitHandler(inst->env_, [self](node::Environment* env, int code) {
+    self->exit_code_ = code;
+    self->stopped_ = true;
+    node::Stop(env);
+  });
 
-    v8::Local<v8::String> src;
-    if (!v8::String::NewFromUtf8(isolate_, code.c_str(), v8::NewStringType::kNormal).ToLocal(&src)) {
-        v8::String::Utf8Value err(isolate_, trycatch.Exception());
-        std::cerr << "[JS String Error] " << ((*err) ? *err : "unknown") << std::endl;
-        return v8::Local<v8::Value>();
+  std::string boot_error;
+  {
+    Scope scope(inst.get());
+    Isolate* iso = inst->isolate_;
+    Local<Context> ctx = scope.context();
+    MaybeLocal<Value> loaded = node::LoadEnvironment(
+        inst->env_,
+        [&](const node::StartExecutionCallbackInfo& info) -> MaybeLocal<Value> {
+          EscapableHandleScope hs(iso);
+          TryCatch tc(iso);
+          Local<Value> acorn, walk, result;
+          Local<Function> boot;
+          Local<Object> options = Object::New(iso);
+          bool ok =
+              LoadUmd(ctx, nodebridge_js::kAcorn, sizeof(nodebridge_js::kAcorn),
+                      "nodebridge:acorn.js")
+                  .ToLocal(&acorn) &&
+              LoadUmd(ctx, nodebridge_js::kWalk, sizeof(nodebridge_js::kWalk),
+                      "nodebridge:walk.js")
+                  .ToLocal(&walk) &&
+              options
+                  ->Set(ctx, String::NewFromUtf8Literal(iso, "base"),
+                        String::NewFromUtf8(iso, base_dir.c_str()).ToLocalChecked())
+                  .IsJust() &&
+              CompileEmbedded(ctx, nodebridge_js::kBootstrap,
+                              sizeof(nodebridge_js::kBootstrap), "nodebridge:bootstrap.js",
+                              {"process", "require", "acorn", "walk", "options"})
+                  .ToLocal(&boot);
+          if (ok) {
+            Local<Value> argv2[] = {info.process_object, info.native_require, acorn, walk,
+                                    options};
+            ok = boot->Call(ctx, v8::Undefined(iso), 5, argv2).ToLocal(&result);
+          }
+          if (!ok) {
+            boot_error = tc.HasCaught() ? ExceptionText(iso, ctx, tc)
+                                        : std::string("bootstrap failed");
+            return {};
+          }
+          return hs.Escape(result);
+        });
+    Local<Value> bridge;
+    if (loaded.ToLocal(&bridge) && bridge->IsObject()) {
+      inst->bridge_.Reset(iso, bridge.As<Object>());
+    } else if (boot_error.empty()) {
+      boot_error = "node::LoadEnvironment failed";
     }
-
-    v8::Local<v8::Script> script;
-    if (!v8::Script::Compile(ctx, src).ToLocal(&script)) {
-        v8::String::Utf8Value err(isolate_, trycatch.Exception());
-        std::cerr << "[JS Compile Error] " << ((*err) ? *err : "unknown") << std::endl;
-        return v8::Local<v8::Value>();
-    }
-
-    v8::Local<v8::Value> result;
-    if (!script->Run(ctx).ToLocal(&result)) {
-        v8::String::Utf8Value err(isolate_, trycatch.Exception());
-        std::cerr << "[JS Runtime Error] " << ((*err) ? *err : "unknown") << std::endl;
-        return v8::Local<v8::Value>();
-    }
-
-    return result;
+  }
+  if (!boot_error.empty()) {
+    if (error) *error = "nodebridge bootstrap failed: " + boot_error;
+    inst->Close();
+    return nullptr;
+  }
+  return inst;
 }
 
-v8::Local<v8::Value> NodeBridge::GetGlobalProperty(const std::string& name) {
-    if (!InitializeIfNeeded()) return v8::Local<v8::Value>();
-    if (!isolate_) return v8::Local<v8::Value>();
+NodeInstance::~NodeInstance() { Close(); }
 
-    v8::Isolate::Scope isolate_scope(isolate_);
-    v8::HandleScope handle_scope(isolate_);
-    v8::Local<v8::Context> ctx = context_.Get(isolate_);
-    if (ctx.IsEmpty()) return v8::Local<v8::Value>();
-    v8::Context::Scope context_scope(ctx);
-
-    v8::Local<v8::String> key;
-    if (!v8::String::NewFromUtf8(isolate_, name.c_str(), v8::NewStringType::kNormal).ToLocal(&key))
-        return v8::Local<v8::Value>();
-
-    v8::Local<v8::Object> global = ctx->Global();
-    v8::Local<v8::Value> val;
-    if (!global->Get(ctx, key).ToLocal(&val))
-        return v8::Local<v8::Value>();
-    return val;
-}
-
-node_handle_t NodeBridge::RegisterObject(v8::Local<v8::Value> obj) {
-    if (obj.IsEmpty()) return 0;
-    if (!InitializeIfNeeded()) return 0;
-    if (!isolate_) return 0;
-
-    node_handle_t h = next_handle_++;
-
-    while (handles_.find(h) != handles_.end()) {
-        h = next_handle_++;
+void NodeInstance::Close() {
+  if (!setup_) return;
+  {
+    Scope scope(this);
+    if (!stopped_ && !bridge_.IsEmpty()) {
+      TryCatch tc(isolate_);
+      node::EmitProcessExit(env_);  // run process.on('exit') listeners
     }
-
-    handles_[h] = std::make_unique<NodeObjectHandle>(isolate_, obj);
-    return h;
+    bridge_.Reset();
+    node::Stop(env_);
+  }
+  stopped_ = true;
+  setup_.reset();  // disposes environment, context, loop and isolate
+  env_ = nullptr;
+  isolate_ = nullptr;
 }
 
-v8::Local<v8::Value> NodeBridge::GetObject(node_handle_t h) {
-    if (!InitializeIfNeeded()) return v8::Local<v8::Value>();
-    if (!isolate_) return v8::Local<v8::Value>();
+Local<Context> NodeInstance::context() const { return setup_->context(); }
 
-    auto it = handles_.find(h);
-    if (it == handles_.end()) return v8::Local<v8::Value>();
+Local<Object> NodeInstance::global() const { return setup_->context()->Global(); }
 
-    v8::HandleScope hs(isolate_);
-    return it->second->Get();
+Local<String> NodeInstance::Str(const std::string& s) const {
+  return String::NewFromUtf8(isolate_, s.data(), v8::NewStringType::kNormal,
+                             static_cast<int>(s.size()))
+      .ToLocalChecked();
 }
 
-void NodeBridge::ReleaseObject(node_handle_t h) {
-    auto it = handles_.find(h);
-    if (it != handles_.end()) {
-        handles_.erase(it);
+void NodeInstance::DrainMicrotasks() {
+  // Closing an outermost CallbackScope runs process.nextTick callbacks and
+  // the microtask queue, exactly as after any Node.js callback.
+  node::CallbackScope cbs(env_, Object::New(isolate_), {0, 0});
+}
+
+template <typename F>
+Outcome NodeInstance::Invoke(F&& fn) {
+  Outcome out;
+  if (!alive()) {
+    out.status = Outcome::kTerminated;
+    out.message = "the Node.js interpreter has been stopped or closed";
+    return out;
+  }
+  bool terminated = false;
+  {
+    // CallbackScope: makes this look like a regular Node.js callback, so the
+    // nextTick queue and microtasks run when it closes. Our own TryCatch is
+    // inside it so exceptions are reported to Python rather than treated as
+    // uncaught exceptions.
+    node::CallbackScope cbs(env_, Object::New(isolate_), {0, 0});
+    TryCatch tc(isolate_);
+    MaybeLocal<Value> r = fn();
+    if (!r.IsEmpty()) {
+      out.status = Outcome::kOk;
+      out.value = r.ToLocalChecked();
+    } else if (tc.HasTerminated() || isolate_->IsExecutionTerminating()) {
+      terminated = true;
+    } else if (tc.HasCaught()) {
+      out.status = Outcome::kJSError;
+      out.value = tc.Exception();
+    } else {
+      out.status = Outcome::kInternalError;
+      out.message = "JavaScript call returned no value";
     }
+  }
+  if (terminated || stopped_) {
+    stopped_ = true;
+    out.status = Outcome::kTerminated;
+    out.value = Local<Value>();
+    out.message = "the Node.js environment was stopped (process.exit(" +
+                  std::to_string(exit_code_) + ") or termination)";
+  }
+  return out;
 }
 
-bool NodeBridge::ValueToString(v8::Local<v8::Value> value, std::string& out) {
-    if (value.IsEmpty()) return false;
-    if (!InitializeIfNeeded()) return false;
-    if (!isolate_) return false;
-
-    v8::Isolate::Scope isolate_scope(isolate_);
-    v8::HandleScope hs(isolate_);
-    v8::Local<v8::Context> ctx = context_.Get(isolate_);
-    if (ctx.IsEmpty()) return false;
-    v8::Context::Scope cs(ctx);
-
-    v8::Local<v8::String> str;
-    if (!value->ToString(ctx).ToLocal(&str)) return false;
-    v8::String::Utf8Value utf8(isolate_, str);
-    if (*utf8) {
-        out.assign(*utf8, utf8.length());
-        return true;
+Outcome NodeInstance::CheckUncaught(Outcome out) {
+  if (!out.ok() || !alive()) return out;
+  Local<Context> ctx = context();
+  Local<Object> bridge = bridge_.Get(isolate_);
+  Local<Value> fn;
+  if (!bridge->Get(ctx, Str("takeUncaught")).ToLocal(&fn) || !fn->IsFunction()) return out;
+  Outcome u = Invoke([&]() { return fn.As<Function>()->Call(ctx, bridge, 0, nullptr); });
+  if (u.ok() && u.value->IsObject()) {
+    Local<Value> err;
+    if (u.value.As<Object>()->Get(ctx, Str("error")).ToLocal(&err)) {
+      Outcome e;
+      e.status = Outcome::kJSError;
+      e.value = err;
+      e.message = "uncaught exception";
+      return e;
     }
-    return false;
+  }
+  if (u.status == Outcome::kTerminated) return u;
+  return out;
 }
 
-bool NodeBridge::ValueToNumber(v8::Local<v8::Value> value, double& out) {
-    if (value.IsEmpty()) return false;
-    if (!InitializeIfNeeded()) return false;
-    if (!isolate_) return false;
+Outcome NodeInstance::UnpackSettled(Local<Value> settled) {
+  Outcome out;
+  Local<Context> ctx = context();
+  if (!settled->IsObject()) {
+    out.status = Outcome::kInternalError;
+    out.message = "unexpected settle() result";
+    return out;
+  }
+  Local<Object> o = settled.As<Object>();
+  Local<Value> ok;
+  if (!o->Get(ctx, Str("ok")).ToLocal(&ok)) {
+    out.status = Outcome::kInternalError;
+    out.message = "unexpected settle() result";
+    return out;
+  }
+  bool success = ok->IsTrue();
+  Local<Value> v;
+  if (!o->Get(ctx, Str(success ? "value" : "error")).ToLocal(&v)) v = v8::Undefined(isolate_);
+  out.status = success ? Outcome::kOk : Outcome::kJSError;
+  out.value = v;
+  return out;
+}
 
-    v8::Isolate::Scope isolate_scope(isolate_);
-    v8::HandleScope hs(isolate_);
-    v8::Local<v8::Context> ctx = context_.Get(isolate_);
-    if (ctx.IsEmpty()) return false;
-    v8::Context::Scope cs(ctx);
-
-    v8::Maybe<double> maybe = value->NumberValue(ctx);
-    if (maybe.IsJust()) {
-        out = maybe.FromJust();
-        return true;
+Outcome NodeInstance::WaitForSettled(Local<Promise> promise) {
+  Outcome out;
+  node::MultiIsolatePlatform* platform = EnsureNodeProcess(nullptr);
+  uv_loop_t* loop = setup_->event_loop();
+  while (promise->State() == Promise::kPending) {
+    if (!alive()) break;
+    platform->DrainTasks(isolate_);
+    if (promise->State() != Promise::kPending || !alive()) break;
+    if (!uv_loop_alive(loop)) {
+      DrainMicrotasks();
+      platform->DrainTasks(isolate_);
+      if (promise->State() != Promise::kPending || !alive()) break;
+      if (!uv_loop_alive(loop)) {
+        out.status = Outcome::kInternalError;
+        out.message =
+            "the promise is still pending but the Node.js event loop has no more work, "
+            "so it can never settle";
+        return out;
+      }
     }
-    return false;
+    uv_run(loop, UV_RUN_ONCE);
+  }
+  if (!alive()) {
+    out.status = Outcome::kTerminated;
+    out.message = "the Node.js environment was stopped (process.exit(" +
+                  std::to_string(exit_code_) + ") or termination)";
+    return out;
+  }
+  return UnpackSettled(promise->Result());
 }
+
+Outcome NodeInstance::Await(Local<Value> value) {
+  if (value.IsEmpty() || !value->IsPromise()) {
+    Outcome out;
+    out.status = Outcome::kOk;
+    out.value = value.IsEmpty() ? Local<Value>(v8::Undefined(isolate_)) : value;
+    return out;
+  }
+  Outcome s = CallHelper("settle", {value});
+  if (!s.ok()) return s;
+  if (!s.value->IsPromise()) {
+    s.status = Outcome::kInternalError;
+    s.message = "settle() did not return a promise";
+    return s;
+  }
+  return CheckUncaught(WaitForSettled(s.value.As<Promise>()));
+}
+
+Outcome NodeInstance::Call(Local<Value> fn, Local<Value> recv,
+                           std::vector<Local<Value>>& args, bool await_result) {
+  Local<Context> ctx = context();
+  if (fn.IsEmpty() || !fn->IsFunction()) {
+    Outcome out;
+    out.status = Outcome::kJSError;
+    out.value = v8::Exception::TypeError(Str("object is not a function"));
+    return out;
+  }
+  Outcome out = Invoke([&]() {
+    return fn.As<Function>()->Call(ctx, recv, static_cast<int>(args.size()), args.data());
+  });
+  if (out.ok() && await_result) return Await(out.value);
+  return CheckUncaught(out);
+}
+
+Outcome NodeInstance::CallHelper(const char* name, std::vector<Local<Value>> args,
+                                 bool await_result) {
+  Outcome out;
+  if (!alive()) {
+    out.status = Outcome::kTerminated;
+    out.message = "the Node.js interpreter has been stopped or closed";
+    return out;
+  }
+  Local<Object> bridge = bridge_.Get(isolate_);
+  Local<Value> fn;
+  if (!bridge->Get(context(), Str(name)).ToLocal(&fn)) {
+    out.status = Outcome::kInternalError;
+    out.message = std::string("missing bridge helper ") + name;
+    return out;
+  }
+  return Call(fn, bridge, args, await_result);
+}
+
+Outcome NodeInstance::GetProperty(Local<Value> obj, Local<Value> key) {
+  Local<Context> ctx = context();
+  if (!obj->IsObject()) {
+    // primitives: go through Object() boxing (e.g. "abc".length)
+    Local<Object> boxed;
+    if (!obj->ToObject(ctx).ToLocal(&boxed)) {
+      Outcome out;
+      out.status = Outcome::kJSError;
+      out.value = v8::Exception::TypeError(Str("cannot read properties of null/undefined"));
+      return out;
+    }
+    obj = boxed;
+  }
+  Local<Object> o = obj.As<Object>();
+  return CheckUncaught(Invoke([&]() { return o->Get(ctx, key); }));
+}
+
+Outcome NodeInstance::SetProperty(Local<Value> obj, Local<Value> key, Local<Value> value) {
+  Local<Context> ctx = context();
+  if (!obj->IsObject()) {
+    Outcome out;
+    out.status = Outcome::kJSError;
+    out.value = v8::Exception::TypeError(Str("cannot set a property on a primitive"));
+    return out;
+  }
+  Local<Object> o = obj.As<Object>();
+  return CheckUncaught(Invoke([&]() -> MaybeLocal<Value> {
+    if (o->Set(ctx, key, value).IsNothing()) return {};
+    return value;
+  }));
+}
+
+Outcome NodeInstance::HasProperty(Local<Value> obj, Local<Value> key) {
+  Local<Context> ctx = context();
+  if (!obj->IsObject()) {
+    Outcome out;
+    out.status = Outcome::kOk;
+    out.value = v8::False(isolate_);
+    return out;
+  }
+  Local<Object> o = obj.As<Object>();
+  return Invoke([&]() -> MaybeLocal<Value> {
+    v8::Maybe<bool> has = o->Has(ctx, key);
+    if (has.IsNothing()) return {};
+    return v8::Boolean::New(isolate_, has.FromJust());
+  });
+}
+
+Outcome NodeInstance::Run(const std::string& code, const std::string& filename,
+                          bool await_result) {
+  std::vector<Local<Value>> args = {
+      Str(code), filename.empty() ? Local<Value>(v8::Undefined(isolate_))
+                                  : Local<Value>(Str(filename))};
+  Outcome out = CallHelper("evaluate", args);
+  if (!out.ok()) return out;
+  Local<Context> ctx = context();
+  if (!out.value->IsObject()) {
+    out.status = Outcome::kInternalError;
+    out.message = "unexpected evaluate() result";
+    return out;
+  }
+  Local<Object> r = out.value.As<Object>();
+  Local<Value> is_async, v;
+  if (!r->Get(ctx, Str("async")).ToLocal(&is_async)) is_async = v8::False(isolate_);
+  if (is_async->IsTrue()) {
+    Local<Value> p;
+    if (!r->Get(ctx, Str("promise")).ToLocal(&p) || !p->IsPromise()) {
+      out.status = Outcome::kInternalError;
+      out.message = "unexpected evaluate() result";
+      return out;
+    }
+    out = CheckUncaught(WaitForSettled(p.As<Promise>()));
+  } else {
+    if (!r->Get(ctx, Str("value")).ToLocal(&v)) v = v8::Undefined(isolate_);
+    out.value = v;
+  }
+  if (out.ok() && await_result) out = Await(out.value);
+  return out;
+}
+
+Outcome NodeInstance::SpinEventLoop() {
+  Outcome out;
+  if (!alive()) {
+    out.status = Outcome::kTerminated;
+    out.message = "the Node.js interpreter has been stopped or closed";
+    return out;
+  }
+  node::MultiIsolatePlatform* platform = EnsureNodeProcess(nullptr);
+  uv_loop_t* loop = setup_->event_loop();
+  do {
+    uv_run(loop, UV_RUN_DEFAULT);
+    if (!alive()) break;
+    platform->DrainTasks(isolate_);
+  } while (alive() && uv_loop_alive(loop));
+  if (!alive()) {
+    out.status = Outcome::kTerminated;
+    out.message = "the Node.js environment was stopped (process.exit(" +
+                  std::to_string(exit_code_) + ") or termination)";
+    return out;
+  }
+  out.status = Outcome::kOk;
+  out.value = v8::Undefined(isolate_);
+  return CheckUncaught(out);
+}
+
+}  // namespace nodebridge

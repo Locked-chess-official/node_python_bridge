@@ -20,3 +20,7 @@ __pycache__/*
 *.lib
 *.dll
 *.vcpkg
+src/nodebridge/_node_runtime.py
+compile_commands.json
+.cache/
+.clangd

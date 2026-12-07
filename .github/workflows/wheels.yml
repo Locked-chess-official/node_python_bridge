@@ -1,0 +1,256 @@
+# Build wheels of `nodebridge` (Python -> Node.js).
+#
+# Stable-ABI wheels, per platform (NODEBRIDGE_ABI picks the flavour, see setup.py):
+#   cp310-abi3      Py_LIMITED_API=0x030A0000, instances use PyObject_HEAD; built by 3.10;
+#                   serves every GIL CPython >= 3.10 (the only choice for 3.10 / 3.11)
+#   cp312-abi3      Py_LIMITED_API=0x030C0000, PEP 697 layout (PyObject_GetTypeData); built by
+#                   3.12; serves GIL CPython >= 3.12 -- pip prefers it over cp310-abi3 there
+#   cp315-abi3.abi3t  PEP 803 + PEP 793 module (also compiled as abi3); built by 3.15t;
+#                     pip offers it to free-threaded 3.15t *and* GIL 3.15+ (outranks cp312-abi3)
+# The `resolve-*` jobs put all wheels of a platform into ONE find-links directory and check which
+# one pip really installs on 3.10 / 3.11 / 3.12 / 3.14 / 3.15 / 3.15t.
+# * Windows: Node.js has no official DLL, so the wheels BUNDLE libnode.dll
+#   (NODEBRIDGE_BUNDLE_RUNTIME=1) taken from libnode.yml (prebuilt download or source build).
+# * Linux/macOS: libnode is NOT bundled. The wheels link against the system libnode
+#   (Debian libnode-dev / Homebrew node) and need a libnode with the same ABI
+#   (libnode.so.<NODE_MODULE_VERSION>) on the target machine: `pip install nodebridge` from the
+#   sdist is the portable route there; these wheels are for matching systems.
+name: wheels
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  libnode:
+    uses: ./.github/workflows/libnode.yml
+    with:
+      node_ref: v24.11.1
+      prebuilt_repo: ${{ vars.NODEBRIDGE_LIBNODE_REPO || 'Locked-chess-official/windows_node_build' }}
+      prebuilt_tag: ${{ vars.NODEBRIDGE_LIBNODE_TAG || 'v26.14.0' }}
+
+  windows:
+    name: windows ${{ matrix.abi }} (built by py${{ matrix.python }})
+    needs: libnode
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { abi: abi3-310, python: "3.10",  limited: "0x030A0000" }
+          - { abi: abi3-312, python: "3.12",  limited: "0x030C0000" }
+          - { abi: abi3t,    python: "3.15t", limited: "0x030F0000" }
+    env:
+      NODEBRIDGE_BUNDLE_RUNTIME: "1"
+      NODEBRIDGE_ABI: ${{ matrix.abi }}            # explicit, so the wheel is what the matrix says
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: libnode-windows
+          path: ${{ runner.temp }}/libnode
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build wheel (sdist -> wheel)
+        shell: pwsh
+        env:
+          NODE_SOURCE_DIR: ${{ runner.temp }}/libnode
+        run: |
+          python -c "import sys; print(sys.version)"
+          python -m pip install --upgrade pip build
+          python -m build --outdir dist
+      - name: Check tag and contents (libnode.dll bundled)
+        shell: pwsh
+        run: python .github/scripts/check_wheel.py dist libnode.dll ${{ matrix.abi }}
+      - name: Smoke test in a fresh venv of the building Python (no NODE_SOURCE_DIR)
+        shell: pwsh
+        env:
+          NODEBRIDGE_EXPECT_LIMITED: ${{ matrix.limited }}
+        run: |
+          python -m venv "$env:RUNNER_TEMP\venv-smoke"
+          & "$env:RUNNER_TEMP\venv-smoke\Scripts\python.exe" -m pip install (Get-ChildItem dist\*.whl).FullName
+          Push-Location $env:RUNNER_TEMP
+          & "$env:RUNNER_TEMP\venv-smoke\Scripts\python.exe" "$env:GITHUB_WORKSPACE\.github\scripts\smoke.py"
+          if ($LASTEXITCODE) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-windows-x64-${{ matrix.abi }}
+          path: dist/*.whl
+
+  resolve-windows:
+    name: windows pip resolution (py${{ matrix.python }} -> ${{ matrix.expect_tag }})
+    needs: windows
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.10",  expect_tag: cp310-abi3,  limited: "0x030A0000" }
+          - { python: "3.11",  expect_tag: cp310-abi3,  limited: "0x030A0000" }
+          - { python: "3.12",  expect_tag: cp312-abi3,  limited: "0x030C0000" }
+          - { python: "3.14",  expect_tag: cp312-abi3,  limited: "0x030C0000" }
+          - { python: "3.15",  expect_tag: cp315-abi3.abi3t, limited: "0x030F0000" }
+          - { python: "3.15t", expect_tag: cp315-abi3.abi3t, limited: "0x030F0000" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-windows-x64-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/wheels
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: pip install --no-index --find-links (all three wheels present) + smoke
+        shell: pwsh
+        env:
+          NODEBRIDGE_EXPECT_LIMITED: ${{ matrix.limited }}
+        run: |
+          Get-ChildItem "$env:RUNNER_TEMP\wheels" | Select-Object Name
+          python -m venv "$env:RUNNER_TEMP\venv"
+          & "$env:RUNNER_TEMP\venv\Scripts\python.exe" -m pip install --no-index --find-links "$env:RUNNER_TEMP\wheels" nodebridge
+          $tag = Get-ChildItem "$env:RUNNER_TEMP\venv\Lib\site-packages\nodebridge-*.dist-info\WHEEL" | Get-Content | Select-String "^Tag"
+          echo $tag
+          if (-not ($tag -match "${{ matrix.expect_tag }}")) { echo "expected tag ${{ matrix.expect_tag }}"; exit 1 }
+          Push-Location $env:RUNNER_TEMP
+          & "$env:RUNNER_TEMP\venv\Scripts\python.exe" "$env:GITHUB_WORKSPACE\.github\scripts\smoke.py"
+          if ($LASTEXITCODE) { exit 1 }
+
+  linux:
+    name: linux ${{ matrix.abi }} (built by py${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    container: debian:trixie                       # libnode-dev = Node.js 20.19 -> libnode.so.115
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { abi: abi3-310, python: "3.10",  limited: "0x030A0000" }
+          - { abi: abi3-312, python: "3.12",  limited: "0x030C0000" }
+          - { abi: abi3t,    python: "3.15t", limited: "0x030F0000" }
+    env:
+      NODEBRIDGE_ABI: ${{ matrix.abi }}
+    steps:
+      - name: Install toolchain + libnode + uv
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential git ca-certificates curl patchelf \
+            libnode-dev
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+      - name: Build wheel (sdist -> wheel), libnode linked, not bundled
+        run: |
+          set -eux
+          export PATH="$HOME/.local/bin:$PATH"
+          uv python install "${{ matrix.python }}"
+          uv venv -p "${{ matrix.python }}" /tmp/venv
+          uv pip install -p /tmp/venv/bin/python pip build auditwheel
+          /tmp/venv/bin/python -m build --outdir rawdist
+      - name: auditwheel repair (manylinux tag; libnode is a system dependency, not grafted)
+        run: |
+          set -eux
+          /tmp/venv/bin/auditwheel show rawdist/*.whl
+          /tmp/venv/bin/auditwheel repair --exclude 'libnode.so.*' -w dist rawdist/*.whl
+          cp rawdist/*.tar.gz dist/ || true
+          mkdir -p wheelonly && cp dist/*.whl wheelonly/
+          /tmp/venv/bin/python .github/scripts/check_wheel.py wheelonly none ${{ matrix.abi }}
+      - name: Smoke test (fresh venv, system libnode)
+        env:
+          NODEBRIDGE_EXPECT_LIMITED: ${{ matrix.limited }}
+        run: |
+          set -eux
+          export PATH="$HOME/.local/bin:$PATH"
+          uv venv -p "${{ matrix.python }}" /tmp/venv-test
+          uv pip install -p /tmp/venv-test/bin/python wheelonly/*.whl
+          (cd /tmp && /tmp/venv-test/bin/python "$GITHUB_WORKSPACE/.github/scripts/smoke.py")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-linux-x86_64-libnode115-${{ matrix.abi }}
+          path: |
+            wheelonly/*.whl
+
+  resolve-linux:
+    name: linux pip resolution (py${{ matrix.python }} -> ${{ matrix.expect_tag }})
+    needs: linux
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.10",  expect_tag: cp310-abi3,  limited: "0x030A0000" }
+          - { python: "3.11",  expect_tag: cp310-abi3,  limited: "0x030A0000" }
+          - { python: "3.12",  expect_tag: cp312-abi3,  limited: "0x030C0000" }
+          - { python: "3.14",  expect_tag: cp312-abi3,  limited: "0x030C0000" }
+          - { python: "3.15",  expect_tag: cp315-abi3.abi3t, limited: "0x030F0000" }
+          - { python: "3.15t", expect_tag: cp315-abi3.abi3t, limited: "0x030F0000" }
+    steps:
+      - name: Install libnode + uv
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl libnode115
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-linux-x86_64-libnode115-*
+          merge-multiple: true
+          path: wheels
+      - name: pip install --no-index --find-links (all three wheels present) + smoke
+        env:
+          NODEBRIDGE_EXPECT_LIMITED: ${{ matrix.limited }}
+        run: |
+          set -eux
+          export PATH="$HOME/.local/bin:$PATH"
+          ls wheels
+          uv python install "${{ matrix.python }}"
+          uv venv -p "${{ matrix.python }}" /tmp/venv
+          uv pip install -p /tmp/venv/bin/python pip
+          /tmp/venv/bin/python -m pip install --no-index --find-links wheels nodebridge
+          cat /tmp/venv/lib/python*/site-packages/nodebridge-*.dist-info/WHEEL | grep '^Tag'
+          cat /tmp/venv/lib/python*/site-packages/nodebridge-*.dist-info/WHEEL | grep '^Tag' | grep -q "${{ matrix.expect_tag }}"
+          (cd /tmp && /tmp/venv/bin/python "$GITHUB_WORKSPACE/.github/scripts/smoke.py")
+
+  macos:
+    name: macos ${{ matrix.abi }} (built by py${{ matrix.python }})
+    runs-on: macos-14
+    continue-on-error: true                        # experimental: untested on a real Mac so far
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { abi: abi3-310, python: "3.10", limited: "0x030A0000" }
+          - { abi: abi3-312, python: "3.12", limited: "0x030C0000" }
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      NODEBRIDGE_ABI: ${{ matrix.abi }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install Homebrew node (ships libnode.dylib + headers)
+        run: brew install node
+      - name: Build wheel (sdist -> wheel), libnode linked, not bundled
+        run: |
+          set -eux
+          python -m pip install --upgrade pip build
+          python -m build --outdir dist
+          python .github/scripts/check_wheel.py dist none ${{ matrix.abi }}
+      - name: Smoke test (system libnode)
+        env:
+          NODEBRIDGE_EXPECT_LIMITED: ${{ matrix.limited }}
+        run: |
+          set -eux
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install dist/*.whl
+          (cd "$RUNNER_TEMP" && "$RUNNER_TEMP/venv/bin/python" "$GITHUB_WORKSPACE/.github/scripts/smoke.py")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos-arm64-${{ matrix.abi }}
+          path: dist/*.whl
