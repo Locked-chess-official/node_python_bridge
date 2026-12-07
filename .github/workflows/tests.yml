@@ -95,7 +95,7 @@ jobs:
           cd /tmp && /tmp/venv/bin/python "$GITHUB_WORKSPACE/.github/scripts/smoke.py"
   nodebridge-macos:
     name: nodebridge (macos, homebrew libnode, py${{ matrix.python }})
-    runs-on: macos-14
+    runs-on: macos-15
     continue-on-error: true                        # experimental: untested on a real Mac so far
     strategy:
       fail-fast: false
@@ -127,11 +127,11 @@ jobs:
   pybridge:
     name: pybridge (${{ matrix.os }}, py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.os == 'macos-14' }}
+    continue-on-error: ${{ matrix.os == 'macos-15' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, ubuntu-24.04, macos-14]
+        os: [windows-2022, ubuntu-24.04, macos-15]
         # 3.15t: get_python_config.py -> abi3t defines + python3t.lib / libpython3.15t
         python: ["3.10", "3.14", "3.15t"]
     steps:

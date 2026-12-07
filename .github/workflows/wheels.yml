@@ -220,7 +220,7 @@ jobs:
 
   macos:
     name: macos py${{ matrix.python }}
-    runs-on: macos-14
+    runs-on: macos-15
     continue-on-error: true                        # experimental: untested on a real Mac so far
     strategy:
       fail-fast: false
@@ -231,7 +231,7 @@ jobs:
           - { python: "3.14",  tag: "cp314-cp314" }
           - { python: "3.14t", tag: "cp314-cp314t" }
     env:
-      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
