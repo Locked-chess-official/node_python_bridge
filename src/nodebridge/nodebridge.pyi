@@ -5,8 +5,6 @@ from typing import Any, Iterable, Union
 
 JSValue = Union["NodeObject", str, int, float, bool, None]
 NODE_VERSION: str
-_LIMITED_API: int  # Py_LIMITED_API this extension was built with (0x030A0000 / 0x030C0000 / 0x030F0000)
-_LAYOUT: str  # "object-head" (cp310-abi3) or "type-data" (cp312-abi3, abi3t)
 
 class JSError(RuntimeError):
     js_name: str

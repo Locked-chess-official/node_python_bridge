@@ -75,41 +75,16 @@ scripts see a usable `process.execPath`.
 
 ## Building
 
-Both sides use the **Python Limited API** only, so a platform needs at most three `nodebridge` wheels,
-selected by `NODEBRIDGE_ABI`:
-
-| wheel | CPython versions |
-| --- | --- |
-| `cp310-abi3` | any CPython >= 3.10 (3.10/3.11 only have this one) |
-| `cp312-abi3` | any CPython >= 3.12 |
-| `cp315-abi3.abi3t` | free-threaded 3.15t+ and GIL 3.15+ |
-
-Module file names: `nodebridge.pyd` on Windows; on Linux/macOS `nodebridge.abi3.so` for abi3 and
-`nodebridge.abi3t.so` for abi3t. When several wheels are present, pip picks the highest abi3 tag it
-supports.
-
-| `NODEBRIDGE_ABI` | result |
-| --- | --- |
-| `auto` (default) | GIL: < 3.12 → `abi3-310`, >= 3.12 → `abi3-312`; free-threaded >= 3.15 → `abi3t`; 3.13t/3.14t → `none` (no Limited API) |
-| `abi3` | same as `auto` for GIL builds |
-| `abi3-310` | force `cp310-abi3` (buildable with any Python >= 3.10) |
-| `abi3-312` | force `cp312-abi3` (requires a build Python >= 3.12) |
-| `abi3t` | see below |
-| `none` | build for the exact version (`cp3XY-cp3XY`) |
+The `nodebridge` extension is built against the **full CPython API** (not the Stable ABI). Wheels are
+version-specific: `cp310`, `cp311`, … including free-threaded tags such as `cp313t` and `cp314t`.
+The Node→Python addon (`pybridge`) is separate and still uses the Limited API (see below).
 
 You need Python >= 3.10, a C++20 compiler, and **libnode** (Node as a library, not the node executable).
 Run `python find_node.py` to see which library will be used.
 
-### abi3t (PEP 803, free-threaded 3.15t+)
-
-CPython 3.15 adds a stable ABI that also works under free-threading. With `NODEBRIDGE_ABI=abi3t` the
-wheel (`cp315-abi3.abi3t`, dual-tagged) loads on 3.15t+ **and** on GIL 3.15+; set
-`NODEBRIDGE_ABI3T_TAG=abi3t` for a 3.15t-only tag (`cp315-abi3t`).
-
 ```bat
-py -3.15t -m pip install .                    :: auto -> cp315-abi3.abi3t
-set NODEBRIDGE_ABI=abi3t& py -3.15 -m build   :: build an abi3t wheel from GIL 3.15
-set NODEBRIDGE_ABI=abi3-310& py -3.14 -m build  :: build a cp310-abi3 wheel with a newer Python
+py -3.14 -m pip install .
+py -3.14t -m pip install .                 :: free-threaded 3.14
 ```
 
 ### Windows (build the DLL flavour of Node from source)
@@ -233,17 +208,17 @@ the clangd extension in VS Code and disable the cpptools IntelliSense engine to 
 ```
 npm install                                  # provides node-addon-api, needed by pybridge
 python tools/gen_compile_commands.py         # uses the current Python headers; --python-include overrides
-python tools/gen_compile_commands.py --abi abi3-310   # or abi3-312 / abi3t
+python tools/gen_compile_commands.py --abi abi3-310   # pybridge Limited-API flavour only
 ```
 
-Useful flags: `--abi auto|abi3|abi3-310|abi3-312|abi3t` (defaults to `NODEBRIDGE_ABI`, else `auto`),
-`--node-source`, `--node-include`, `--addon-api`, `--compiler`, `-o`. Re-run after switching Python or
-Node versions. A `.clangd` file is checked in, pointing at `compile_commands.json`.
+Useful flags: `--abi auto|abi3|abi3-310|abi3-312|abi3t` (applies to pybridge; defaults to `PYBRIDGE_ABI`
+or `auto`), `--node-source`, `--node-include`, `--addon-api`, `--compiler`, `-o`. Re-run after switching
+Python or Node versions. A `.clangd` file is checked in, pointing at `compile_commands.json`.
 
 ## CI (`.github/workflows/`)
 
 | workflow | what it does |
 | --- | --- |
 | `libnode.yml` | Windows reusable workflow: fetches prebuilt libnode (default tag **v26.14.0**; override via `prebuilt_url` / `prebuilt_repo` / `prebuilt_tag` inputs or the `NODEBRIDGE_LIBNODE_REPO` / `_TAG` repository variables), or builds from source when `use_prebuilt: false`; uploads a trimmed tree as the `libnode-windows` artifact. |
-| `tests.yml` | Tests both sides: `nodebridge` (compile + test suite + pip-install smoke test) on Windows, Linux and macOS (experimental), across Python 3.10–3.15/3.15t; `pybridge` (`npm install` + `npm test` + C-extension smoke test) on all three platforms with Python 3.10/3.14/3.15t. |
-| `wheels.yml` | Builds `cp310-abi3`, `cp312-abi3` and `cp315-abi3.abi3t` wheels per platform, checks their tags/contents and smoke-tests them in a fresh venv; `resolve-windows` / `resolve-linux` verify that `pip install --no-index --find-links` picks the right wheel for each Python version. |
+| `tests.yml` | Tests both sides: `nodebridge` (compile + test suite + pip-install smoke test) on Windows, Linux and macOS (experimental), across Python 3.10–3.15 including free-threaded 3.13t/3.14t/3.15t; `pybridge` (`npm install` + `npm test` + C-extension smoke test) on all three platforms with Python 3.10/3.14/3.15t. |
+| `wheels.yml` | Builds a version-specific wheel per CPython (`cp310`–`cp314`, `cp313t`, `cp314t`, and 3.15/3.15t where the runner supports it), checks tags/contents and smoke-tests each wheel in a fresh venv. |

@@ -37,24 +37,9 @@ build/libnode-prebuilt/<tag>-<arch>/ and uses it as NODE_SOURCE_DIR.
 NODEBRIDGE_FETCH_LIBNODE=0 disables the automatic fetch; an explicit NODE_SOURCE_DIR
 or NODE_LIBRARY always wins.
 
-Target ABI -- NODEBRIDGE_ABI=auto (default) | abi3 | abi3-310 | abi3-312 | abi3t | none:
-  * abi3-310 : Stable ABI 3.10 (Py_LIMITED_API=0x030A0000) -> cp310-abi3 wheel for every
-            GIL-enabled CPython >= 3.10. Instances use PyObject_HEAD (headers of 3.10/3.11
-            expose it): fixed-offset payload access. Build with any GIL CPython >= 3.10.
-  * abi3-312 : Stable ABI 3.12 (Py_LIMITED_API=0x030C0000) -> cp312-abi3 wheel for every
-            GIL-enabled CPython >= 3.12. PEP 697 instance layout (negative basicsize +
-            PyObject_GetTypeData, offset cached). Needs a build interpreter >= 3.12.
-            pip prefers it over cp310-abi3 on 3.12+ (higher abi3 tag wins).
-  * abi3  : (= auto on GIL builds) pick by the build interpreter: < 3.12 -> abi3-310,
-            >= 3.12 -> abi3-312.
-  * abi3t : Stable ABI 3.15 for abi3 *and* abi3t at once (PEP 803: Py_LIMITED_API +
-            Py_TARGET_ABI3T = 0x030F0000, PEP 793 PyModExport_ hook) -> cp315-abi3.abi3t
-            wheel (nodebridge.abi3t.so / .pyd). Loads on 3.15+ free-threaded *and* GIL-enabled
-            interpreters; pip therefore prefers it over cp312-abi3 on GIL 3.15+. Default on
-            free-threaded 3.15t+; needs a >= 3.15 build interpreter (either flavour).
-            NODEBRIDGE_ABI3T_TAG=abi3t -> single cp315-abi3t tag (then only 3.15t picks it).
-  * none  : version-specific build (cp3XY-cp3XY[t]); default on free-threaded 3.13t/3.14t,
-            which have no Stable ABI.
+The Python extension is built against the full CPython API (not the Stable ABI),
+so each wheel is version-specific: cp310, cp311, … and free-threaded tags such as
+cp314t. The Node→Python addon (pybridge) is separate and still uses the Limited API.
 
 Other environment knobs: NODE_SOURCE_DIR, NODE_LIBRARY, NODE_INCLUDE_DIR,
 NODE_PREFER_STATIC=1, NODEBRIDGE_DEBUG=1 (debug info).
@@ -86,48 +71,6 @@ PKG_SRC = ROOT / "src" / "nodebridge"
 RUNTIME_INFO = "_node_runtime.py"
 
 BUNDLE_ENV = "NODEBRIDGE_BUNDLE_RUNTIME"
-
-# Python Limited API / Stable ABI. Keep in sync with src/nodebridge.cc,
-# include/pywrapper.h and get_python_config.py.
-ABI_ENV = "NODEBRIDGE_ABI"
-ABI3_310_HEX, ABI3_310_TAG = "0x030A0000", "cp310"   # abi3, CPython >= 3.10 (PyObject_HEAD)
-ABI3_312_HEX, ABI3_312_TAG = "0x030C0000", "cp312"   # abi3, CPython >= 3.12 (PEP 697)
-ABI3T_HEX, ABI3T_TAG = "0x030F0000", "cp315"         # abi3 + abi3t, CPython >= 3.15
-ABI_VARIANTS = {"abi3-310": (ABI3_310_HEX, ABI3_310_TAG), "abi3-312": (ABI3_312_HEX, ABI3_312_TAG),
-                "abi3t": (ABI3T_HEX, ABI3T_TAG)}
-FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
-
-
-def target_abi() -> str:
-    """-> "abi3-310" | "abi3-312" | "abi3t" | "none" (see the module docstring)."""
-    req = os.environ.get(ABI_ENV, "auto").strip().lower().replace("_", "-") or "auto"
-    req = {"cp310": "abi3-310", "cp312": "abi3-312", "abi3.310": "abi3-310"}.get(req, req)
-    if req not in ("auto", "abi3", "abi3-310", "abi3-312", "abi3t", "none"):
-        sys.exit(f"{ABI_ENV}={req!r}: expected auto, abi3, abi3-310, abi3-312, abi3t or none")
-    if req == "auto":
-        if FREE_THREADED:
-            return "abi3t" if sys.version_info >= (3, 15) else "none"
-        req = "abi3"
-    if req == "abi3":
-        if FREE_THREADED:
-            sys.exit(f"{ABI_ENV}=abi3 cannot be built by a free-threaded interpreter "
-                     "(use abi3t on 3.15t+, or a GIL-enabled Python)")
-        return "abi3-312" if sys.version_info >= (3, 12) else "abi3-310"
-    if req in ("abi3-310", "abi3-312") and FREE_THREADED:
-        sys.exit(f"{ABI_ENV}={req} cannot be built by a free-threaded interpreter "
-                 "(abi3 does not exist there; use abi3t on 3.15t+)")
-    if req == "abi3-312" and sys.version_info < (3, 12):
-        sys.exit(f"{ABI_ENV}=abi3-312 needs a Python >= 3.12 build interpreter "
-                 f"(running {sys.version_info[0]}.{sys.version_info[1]}); use abi3-310 there")
-    if req == "abi3t" and sys.version_info < (3, 15):
-        sys.exit(f"{ABI_ENV}=abi3t needs a Python >= 3.15 build interpreter "
-                 f"(running {sys.version_info[0]}.{sys.version_info[1]})")
-    return req
-
-
-TARGET_ABI = target_abi()
-USE_LIMITED_API = TARGET_ABI != "none"
-LIMITED_API_HEX, LIMITED_API_TAG = ABI_VARIANTS.get(TARGET_ABI, (None, None))
 LEGACY_BUNDLE_ENV = "NODEBRIDGE_BUNDLE_LIBNODE"
 
 
@@ -233,28 +176,13 @@ def link_file(src: Path, dst: Path) -> str | None:
 
 
 class NodeBuildExt(build_ext):
-    def get_ext_filename(self, fullname):
-        name = super().get_ext_filename(fullname)
-        # setuptools names the module .abi3.so when the *build* interpreter has a GIL;
-        # an abi3+abi3t module must be .abi3t.so so 3.15t can import it too (GIL 3.15+
-        # also looks for .abi3t.so). Windows uses plain .pyd for both.
-        if TARGET_ABI == "abi3t":
-            name = re.sub(r"\.abi3(?=[.-])", ".abi3t", name, count=1)
-        return name
-
-    def get_export_symbols(self, ext):
-        # abi3t modules export the PEP 793 hook instead of PyInit_ (MSVC: /EXPORT:...)
-        if TARGET_ABI == "abi3t":
-            return ["PyModExport_" + ext.name.split(".")[-1]]
-        return super().get_export_symbols(ext)
-
     def build_extensions(self):
         node = locate_node()
         self._node = node
+        ver = sysconfig.get_config_var("py_version_nodot") or f"{sys.version_info[0]}{sys.version_info[1]}"
+        abi = sysconfig.get_config_var("SOABI") or f"cp{ver}"
         print(f"[nodebridge] Node.js {node.node_version} ({node.kind}) via {node.source}")
-        print(f"[nodebridge]   ABI     : {TARGET_ABI}"
-              f"{' (Py_LIMITED_API=' + LIMITED_API_HEX + ')' if USE_LIMITED_API else ''}"
-              f"  ({ABI_ENV}={os.environ.get(ABI_ENV, '')!r})")
+        print(f"[nodebridge]   ABI     : full CPython API ({abi})")
         print(f"[nodebridge]   library : {node.library}")
         print(f"[nodebridge]   includes: {node.include_dirs}")
         print(f"[nodebridge]   runtime : {'copy into package' if bundle_runtime() else 'link (not copied)'}"
@@ -272,11 +200,6 @@ class NodeBuildExt(build_ext):
             ext.include_dirs += [str(ROOT / "include"), str(GEN_DIR)] + node_inc
             ext.define_macros += [("BUILDING_NODE_EXTENSION", "1"), ("NODE_GYP_MODULE_NAME", "nodebridge")]
             ext.define_macros += node.defines
-            if USE_LIMITED_API:
-                ext.define_macros += [("Py_LIMITED_API", LIMITED_API_HEX)]
-            if TARGET_ABI == "abi3t":
-                # compile for abi3 and abi3t at the same time (PEP 803 recommendation)
-                ext.define_macros += [("Py_TARGET_ABI3T", ABI3T_HEX)]
             if IS_WIN:
                 ext.define_macros += [("USING_V8_SHARED", "1"), ("USING_UV_SHARED", "1"),
                                       ("NOMINMAX", None), ("WIN32_LEAN_AND_MEAN", None),
@@ -395,26 +318,6 @@ class NodeBuildExt(build_ext):
 
 
 CMDCLASS = {"build_ext": NodeBuildExt}
-try:
-    from setuptools.command.bdist_wheel import bdist_wheel as _bdist_wheel
-except ImportError:  # setuptools < 70.1
-    _bdist_wheel = None
-
-if _bdist_wheel is not None:
-    class NodeBdistWheel(_bdist_wheel):
-        def get_tag(self):
-            impl, abi, plat = super().get_tag()
-            # The module is compiled for abi3 *and* abi3t and its file is nodebridge.abi3t.*,
-            # so it loads on 3.15+ GIL and free-threaded builds. Default tag is the PEP 803
-            # dual tag cp315-abi3.abi3t (pip then prefers it over cp312-abi3 on GIL 3.15+).
-            # NODEBRIDGE_ABI3T_TAG=abi3t gives the single tag (only 3.15t picks it).
-            if TARGET_ABI == "abi3t":
-                abi = os.environ.get("NODEBRIDGE_ABI3T_TAG", "abi3.abi3t").strip() or "abi3.abi3t"
-                if abi not in ("abi3t", "abi3.abi3t"):
-                    sys.exit("NODEBRIDGE_ABI3T_TAG must be abi3t or abi3.abi3t")
-            return impl, abi, plat
-
-    CMDCLASS["bdist_wheel"] = NodeBdistWheel
 
 
 setup(
@@ -437,11 +340,8 @@ setup(
                            depends=["include/nodewrapper.h", "src/js/bootstrap.js",
                                     "third_party/acorn/acorn.js", "third_party/acorn/walk.js",
                                     "tools/embed_js.py"],
-                           py_limited_api=USE_LIMITED_API,
                            language="c++")],
     cmdclass=CMDCLASS,
-    # tag the wheel cp310-abi3 / cp315-abi3.abi3t (stable ABI) instead of cp3XY-cp3XY
-    options={"bdist_wheel": {"py_limited_api": LIMITED_API_TAG}} if USE_LIMITED_API else {},
     python_requires=">=3.10",
     zip_safe=False,
 )

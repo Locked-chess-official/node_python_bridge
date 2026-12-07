@@ -26,7 +26,8 @@ The compiler need not exist on disk; clangd only uses the command to pick the dr
 
 Environment (same as setup.py): NODE_SOURCE_DIR, NODE_LIBRARY, NODE_INCLUDE_DIR, ...;
 plus NODE_ADDON_API_DIR / NODE_GYP_DEVDIR for the pybridge side.
---abi (or NODEBRIDGE_ABI), nodebridge side (the pybridge side is always 3.10 abi3, or abi3t on
+--abi (or PYBRIDGE_ABI / NODEBRIDGE_ABI): Limited-API flavour of the *pybridge* addon only.
+nodebridge itself always uses the full CPython API. The pybridge side is 3.10 abi3, or abi3t on
 a free-threaded Python):
   abi3-310 -> Py_LIMITED_API=0x030A0000 (PyObject_HEAD layout, PyInit_ path)
   abi3-312 -> Py_LIMITED_API=0x030C0000 (PEP 697 layout: PyObject_GetTypeData)
@@ -177,19 +178,18 @@ def main() -> int:
     ap.add_argument("--compiler", help="driver name in the database (default: clang-cl on "
                                        "Windows, clang++ elsewhere)")
     ap.add_argument("--abi", choices=("auto", "abi3", "abi3-310", "abi3-312", "abi3t"),
-                    default=os.environ.get("NODEBRIDGE_ABI", "auto").lower() if
-                    os.environ.get("NODEBRIDGE_ABI", "auto").lower() in
+                    default=(os.environ.get("PYBRIDGE_ABI") or os.environ.get("NODEBRIDGE_ABI") or "auto").lower()
+                    if (os.environ.get("PYBRIDGE_ABI") or os.environ.get("NODEBRIDGE_ABI") or "auto").lower() in
                     ("auto", "abi3", "abi3-310", "abi3-312", "abi3t") else "auto",
-                    help="stable ABI flavour of the defines (default: NODEBRIDGE_ABI or auto)")
+                    help="Limited-API flavour for pybridge only (default: PYBRIDGE_ABI / NODEBRIDGE_ABI / auto)")
     ap.add_argument("-o", "--output", default=str(ROOT / "compile_commands.json"))
     args = ap.parse_args()
 
     compiler = args.compiler or ("clang-cl" if IS_WIN else "clang++")
     py_inc = python_include(args)
-    limited = limited_api_defines(args.abi)
-    # pybridge: abi3t when asked/free-threaded, otherwise always the 3.10 abi3
-    pb_limited = limited_api_defines("abi3t" if ("Py_TARGET_ABI3T", limited[-1][1]) in limited
-                                     else "abi3-310")
+    # nodebridge: full CPython API (no Py_LIMITED_API).
+    # pybridge: still Limited API (3.10 abi3, or abi3t on a free-threaded 3.15t).
+    pb_limited = limited_api_defines(args.abi)
     node = try_find_node(args)
 
     # ---- nodebridge side (setup.py) ---------------------------------------------------------
@@ -200,7 +200,7 @@ def main() -> int:
         except Exception as e:
             print(f"warning: could not generate nodebridge_js.h: {e}", file=sys.stderr)
     nb_inc = [str(ROOT / "include"), str(GEN_DIR), py_inc]
-    nb_def = [("BUILDING_NODE_EXTENSION", "1"), ("NODE_GYP_MODULE_NAME", "nodebridge"), *limited]
+    nb_def = [("BUILDING_NODE_EXTENSION", "1"), ("NODE_GYP_MODULE_NAME", "nodebridge")]
     if node:
         nb_inc += [d for d in node.include_dirs if d not in ("/usr/include", "/usr/local/include")]
         nb_def += list(node.defines)
@@ -243,7 +243,7 @@ def main() -> int:
 
     Path(args.output).write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {args.output} ({len(entries)} entries)")
-    defs_text = ", ".join("%s=%s" % kv for kv in limited)
+    defs_text = ", ".join("%s=%s" % kv for kv in pb_limited)
     print(f"  Python headers : {py_inc}   ({defs_text})")
     print(f"  Node (nodebridge): {getattr(node, 'source', 'NOT FOUND')}")
     print(f"  Node (pybridge)  : {node_gyp_inc or (node and 'same as nodebridge') or 'NOT FOUND'}")

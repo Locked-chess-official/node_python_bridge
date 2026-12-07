@@ -6,11 +6,9 @@
 //   a.run("import fs from 'node:fs'; x + 1")  # static import / top-level await
 //   b = nodebridge.NodeInterpreter()          # fully isolated from `a`
 #define PY_SSIZE_T_CLEAN
-// Built against the Python Limited API (stable ABI, abi3): one binary for every
-// CPython >= 3.10. setup.py passes the same value; keep them in sync.
-#ifndef Py_LIMITED_API
-#define Py_LIMITED_API 0x030A0000
-#endif
+// Full CPython API (not the Stable ABI). Node/V8 have no stable ABI either, and
+// the full API is required for free-threaded 3.13t/3.14t and for the fastest
+// accessors (direct struct fields, vectorcall, sequence macros).
 #include <Python.h>
 #include <cstddef>
 
@@ -37,38 +35,29 @@ using v8::Value;
 
 namespace {
 
-// --- Limited API helpers (replacements for non-stable-ABI macros) ----------
-// PySequence_Fast_GET_ITEM: `seq` is the list or tuple from PySequence_Fast.
-inline PyObject* SeqFastItem(PyObject* seq, Py_ssize_t i) {  // borrowed
-  return PyList_Check(seq) ? PyList_GetItem(seq, i) : PyTuple_GetItem(seq, i);
+// Sequence item as a new reference. Lists use PyList_GetItemRef on 3.13+
+// (borrowed PyList_GetItem is not free-thread-safe). Tuples are immutable, so
+// PyTuple_GET_ITEM + NewRef is sufficient (PyTuple_GetItemRef is not in all 3.13/3.14 headers).
+inline PyObject* SeqItemRef(PyObject* seq, Py_ssize_t i) {
+  if (PyList_Check(seq)) {
+#if PY_VERSION_HEX >= 0x030D0000
+    return PyList_GetItemRef(seq, i);
+#else
+    return Py_XNewRef(PyList_GET_ITEM(seq, i));
+#endif
+  }
+  if (PyTuple_Check(seq))
+    return Py_XNewRef(PyTuple_GET_ITEM(seq, i));
+  return PySequence_GetItem(seq, i);
 }
-// (tp_alloc / tp_free wrappers: TypeAlloc / TypeFree below, next to the instance layout)
 
 // ---------------------------------------------------------------------------
-// Instance layout -- chosen by the stable-ABI flavour (Py_LIMITED_API)
-//
-//   InterpObj / NodeObj   a PyObject* seen as "an interpreter / a node object"
-//   InterpData / NodeData our per-instance payload, always reached through D(handle)
-//
-//  * Py_LIMITED_API < 3.12  (cp310-abi3; built for 3.10 / 3.11 and used on any 3.10+ GIL
-//    build): the classic layout `struct { PyObject_HEAD; Data d; }`. The headers of these
-//    versions expose PyObject_HEAD; the payload is at a compile-time constant offset and
-//    PyType_Spec.basicsize = sizeof(struct). Fastest possible access. (PyObject_HEAD is
-//    not in the documented Limited API set, but it is stable in practice: ob_refcnt/ob_type
-//    have the same size on every GIL build of 3.10..3.15.)
-//  * Py_LIMITED_API >= 3.12 (cp312-abi3, and abi3t = cp315-abi3.abi3t): PEP 697. PyObject
-//    is never embedded or dereferenced; PyType_Spec.basicsize is *negative* (= extra bytes
-//    after the base layout) and the payload is found with PyObject_GetTypeData(). That call
-//    costs ~2 ns, so the resulting offset is measured once, at the first allocation, and
-//    cached (see tools/bench/layoutbench.c: cached offset == PyObject_HEAD speed). It is
-//    valid for every instance because our types are not subclassable (no BASETYPE flag),
-//    so all instances of a type share one layout; both types derive from `object`, hence
-//    share one offset, which TypeAlloc verifies.
-// The old "read object.__basicsize__ at run time" path is gone: it was only needed for a
-// layout without PyObject_HEAD on < 3.12, and cp310-abi3 now uses PyObject_HEAD instead.
+// Instance layout: ordinary heap-type structs with PyObject_HEAD and a payload
+// reached as `&obj->data`. Types are created with PyType_FromModuleAndSpec
+// (multi-phase init + module state); they are immutable and not subclassable.
 // ---------------------------------------------------------------------------
-struct InterpObj;  // handle: PyObject* of a NodeInterpreter
-struct NodeObj;    // handle: PyObject* of a NodeObject
+struct InterpObj;
+struct NodeObj;
 
 struct InterpData {
   NodeInstance* inst;
@@ -82,39 +71,6 @@ struct NodeData {
   v8::Global<Value>* holder;       // `this` to use when called (may be null)
 };
 
-#if defined(Py_LIMITED_API) && Py_LIMITED_API + 0 >= 0x030C0000
-#define NB_USE_TYPE_DATA 1  // PEP 697: PyType_Spec.basicsize < 0 + PyObject_GetTypeData
-#else
-#define NB_USE_TYPE_DATA 0  // PyObject_HEAD layout
-#endif
-
-#if NB_USE_TYPE_DATA
-std::atomic<Py_ssize_t> g_data_offset{0};  // payload offset from the object start (0 = unknown)
-
-// Value for PyType_Spec.basicsize for a payload of `payload` bytes.
-inline int SpecBasicSize(size_t payload) { return -static_cast<int>(payload); }
-
-inline void* PayloadOf(PyObject* obj) {
-  return reinterpret_cast<char*>(obj) + g_data_offset.load(std::memory_order_relaxed);
-}
-
-// tp_alloc + measure/verify the payload offset (once; GetTypeData is only used here).
-inline PyObject* TypeAlloc(PyTypeObject* type) {
-  PyObject* o = reinterpret_cast<allocfunc>(PyType_GetSlot(type, Py_tp_alloc))(type, 0);
-  if (!o) return nullptr;
-  void* data = PyObject_GetTypeData(o, type);
-  Py_ssize_t off = static_cast<char*>(data) - reinterpret_cast<char*>(o);
-  Py_ssize_t known = g_data_offset.load(std::memory_order_relaxed);
-  if (known == 0) {
-    g_data_offset.store(off, std::memory_order_relaxed);
-  } else if (known != off) {
-    reinterpret_cast<freefunc>(PyType_GetSlot(type, Py_tp_free))(o);
-    PyErr_SetString(PyExc_SystemError, "nodebridge: inconsistent instance data offset");
-    return nullptr;
-  }
-  return o;
-}
-#else
 struct InterpObj {
   PyObject_HEAD
   InterpData data;
@@ -124,27 +80,13 @@ struct NodeObj {
   NodeData data;
 };
 
-inline int SpecBasicSize(size_t) = delete;  // (see the typed overloads below)
-inline int SpecBasicSize(InterpObj*) { return static_cast<int>(sizeof(InterpObj)); }
-inline int SpecBasicSize(NodeObj*) { return static_cast<int>(sizeof(NodeObj)); }
-
-inline PyObject* TypeAlloc(PyTypeObject* type) {
-  return reinterpret_cast<allocfunc>(PyType_GetSlot(type, Py_tp_alloc))(type, 0);
-}
-#endif
-inline void TypeFree(PyTypeObject* type, void* self) {
-  reinterpret_cast<freefunc>(PyType_GetSlot(type, Py_tp_free))(self);
-}
+inline PyObject* TypeAlloc(PyTypeObject* type) { return type->tp_alloc(type, 0); }
+inline void TypeFree(PyTypeObject* type, void* self) { type->tp_free(self); }
 
 inline PyObject* Obj(InterpObj* o) { return reinterpret_cast<PyObject*>(o); }
 inline PyObject* Obj(NodeObj* o) { return reinterpret_cast<PyObject*>(o); }
-#if NB_USE_TYPE_DATA
-inline InterpData* D(InterpObj* o) { return static_cast<InterpData*>(PayloadOf(Obj(o))); }
-inline NodeData* D(NodeObj* o) { return static_cast<NodeData*>(PayloadOf(Obj(o))); }
-#else
 inline InterpData* D(InterpObj* o) { return &o->data; }
 inline NodeData* D(NodeObj* o) { return &o->data; }
-#endif
 
 // Per-module state (PEP 489 multi-phase init + PEP 573): the heap types, the exception
 // class and the shared default interpreter live here, reachable from any instance via
@@ -170,7 +112,7 @@ inline ModState* State(InterpObj* o) { return State(reinterpret_cast<PyObject*>(
 // JS -> Python callbacks may call back into nodebridge on the same thread):
 //   * GIL builds: the lock is normally uncontended; it also fixes a latent deadlock where
 //     a second thread would block inside v8::Locker while holding the GIL.
-//   * free-threaded builds (abi3t loaded by 3.15t): this is what makes Py_mod_gil =
+//   * free-threaded builds (3.13t+): this is what makes Py_mod_gil =
 //     Py_MOD_GIL_NOT_USED honest -- calls from several Python threads are serialised.
 // If the lock is busy we wait with the thread state *detached* (PyEval_SaveThread), so we
 // never block while holding the GIL (GIL builds) or while attached, which would stall a
@@ -359,7 +301,7 @@ PyObject* ToPython(InterpObj* self, Local<Value> v, int depth) {
       if (!e.ok()) { Py_DECREF(list); return RaiseOutcome(self, e); }
       PyObject* item = ToPython(self, e.value, depth + 1);
       if (!item) { Py_DECREF(list); return nullptr; }
-      PyList_SetItem(list, i, item);  // steals `item`
+      PyList_SET_ITEM(list, i, item);  // steals `item`
     }
     return list;
   }
@@ -462,12 +404,15 @@ bool ToJS(InterpObj* self, PyObject* o, Local<Value>* out, int depth = 0) {
   if (PyList_Check(o) || PyTuple_Check(o)) {
     PyObject* seq = PySequence_Fast(o, "expected a sequence");
     if (!seq) return false;
-    Py_ssize_t n = PySequence_Size(seq);
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
     Local<v8::Array> arr = v8::Array::New(iso, static_cast<int>(n));
     for (Py_ssize_t i = 0; i < n; ++i) {
+      PyObject* py_item = SeqItemRef(seq, i);
+      if (!py_item) { Py_DECREF(seq); return false; }
       Local<Value> item;
-      if (!ToJS(self, SeqFastItem(seq, i), &item, depth + 1) ||
-          arr->Set(ctx, static_cast<uint32_t>(i), item).IsNothing()) {
+      bool ok = ToJS(self, py_item, &item, depth + 1);
+      Py_DECREF(py_item);
+      if (!ok || arr->Set(ctx, static_cast<uint32_t>(i), item).IsNothing()) {
         Py_DECREF(seq);
         if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "array conversion failed");
         return false;
@@ -478,30 +423,34 @@ bool ToJS(InterpObj* self, PyObject* o, Local<Value>* out, int depth = 0) {
     return true;
   }
   if (PyDict_Check(o)) {
+    // Snapshot first so we never walk a live dict with borrowed PyDict_Next refs
+    // (unsafe if another thread mutates it on a free-threaded build).
+    PyObject* items = PyDict_Items(o);
+    if (!items) return false;
     Local<v8::Object> obj = v8::Object::New(iso);
-    PyObject *k, *val;
-    Py_ssize_t pos = 0;
-    while (PyDict_Next(o, &pos, &k, &val)) {
+    Py_ssize_t n = PyList_GET_SIZE(items);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+      PyObject* pair = PyList_GET_ITEM(items, i);  // we own `items`
+      PyObject* k = PyTuple_GET_ITEM(pair, 0);
+      PyObject* val = PyTuple_GET_ITEM(pair, 1);
       PyObject* ks = PyObject_Str(k);
-      if (!ks) return false;
+      if (!ks) { Py_DECREF(items); return false; }
       Local<Value> jv;
       bool ok = ToJS(self, val, &jv, depth + 1);
       if (ok) ok = obj->Set(ctx, inst->Str(PyUnicode_AsUTF8AndSize(ks, nullptr)), jv).IsJust();
       Py_DECREF(ks);
       if (!ok) {
+        Py_DECREF(items);
         if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "object conversion failed");
         return false;
       }
     }
+    Py_DECREF(items);
     *out = obj;
     return true;
   }
-  // tp_name is not accessible through the Limited API; use type.__name__.
-  PyObject* tname = PyObject_GetAttrString(reinterpret_cast<PyObject*>(Py_TYPE(o)), "__name__");
-  PyErr_Clear();
-  PyErr_Format(PyExc_TypeError, "cannot convert Python object of type '%S' to JavaScript",
-               tname ? tname : Py_None);
-  Py_XDECREF(tname);
+  const char* tname = Py_TYPE(o) && Py_TYPE(o)->tp_name ? Py_TYPE(o)->tp_name : "<unknown>";
+  PyErr_Format(PyExc_TypeError, "cannot convert Python object of type '%s' to JavaScript", tname);
   return false;
 }
 
@@ -605,15 +554,18 @@ PyObject* Interp_new(PyTypeObject* type, PyObject* args, PyObject* kwargs) {
     if (o == Py_None) return true;
     PyObject* seq = PySequence_Fast(o, "argv/exec_argv must be a sequence of str");
     if (!seq) return false;
-    for (Py_ssize_t i = 0, n = PySequence_Size(seq); i < n; ++i) {
-      PyObject* it = SeqFastItem(seq, i);
+    for (Py_ssize_t i = 0, n = PySequence_Fast_GET_SIZE(seq); i < n; ++i) {
+      PyObject* it = SeqItemRef(seq, i);
+      if (!it) { Py_DECREF(seq); return false; }
       const char* s = PyUnicode_Check(it) ? PyUnicode_AsUTF8AndSize(it, nullptr) : nullptr;
       if (!s) {
+        Py_DECREF(it);
         Py_DECREF(seq);
         if (!PyErr_Occurred()) PyErr_SetString(PyExc_TypeError, "argv items must be str");
         return false;
       }
       out->push_back(s);
+      Py_DECREF(it);
     }
     Py_DECREF(seq);
     return true;
@@ -667,9 +619,6 @@ PyObject* Interp_run(InterpObj* self, PyObject* args, PyObject* kwargs) {
   PyObject* code_obj;
   const char* filename = nullptr;
   int await_result = 0;
-  // No '#' formats here: with Py_LIMITED_API < 3.13 and >= 3.13 headers there is no
-  // PY_SSIZE_T_CLEAN redirection any more, so CPython 3.10-3.12 would reject them
-  // ("PY_SSIZE_T_CLEAN macro must be defined for '#' formats").
   if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O|zp:run", const_cast<char**>(kwlist),
                                    &code_obj, &filename, &await_result))
     return nullptr;
@@ -913,7 +862,8 @@ PyType_Slot Interp_slots[] = {
                        "relative and bare import/require specifiers (default: os.getcwd())."},
     {0, nullptr}};
 
-PyType_Spec Interp_spec = {"nodebridge.NodeInterpreter", 0 /* set in Module_exec */, 0,
+PyType_Spec Interp_spec = {"nodebridge.NodeInterpreter",
+                           static_cast<int>(sizeof(InterpObj)), 0,
                            Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_IMMUTABLETYPE,
                            Interp_slots};
 
@@ -1053,8 +1003,9 @@ PyObject* NodeObj_set(NodeObj* self, PyObject* args) {
   Py_RETURN_NONE;
 }
 
-PyObject* NodeObj_call_impl(NodeObj* self, PyObject* args, PyObject* kwargs, bool wait) {
-  if (kwargs && PyDict_Size(kwargs) > 0) {
+PyObject* NodeObj_call_vec(NodeObj* self, PyObject* const* args, Py_ssize_t nargs,
+                           PyObject* kwnames, bool wait) {
+  if (kwnames && PyTuple_GET_SIZE(kwnames) > 0) {
     PyErr_SetString(PyExc_TypeError, "JavaScript functions do not take keyword arguments");
     return nullptr;
   }
@@ -1062,9 +1013,10 @@ PyObject* NodeObj_call_impl(NodeObj* self, PyObject* args, PyObject* kwargs, boo
   NodeInstance* inst = D(D(self)->interp)->inst;
   NodeInstance::Scope scope(inst);
   std::vector<Local<Value>> argv;
-  for (Py_ssize_t i = 0; i < PyTuple_Size(args); ++i) {
+  argv.reserve(static_cast<size_t>(nargs));
+  for (Py_ssize_t i = 0; i < nargs; ++i) {
     Local<Value> v;
-    if (!ToJS(D(self)->interp, PyTuple_GetItem(args, i), &v)) return nullptr;
+    if (!ToJS(D(self)->interp, args[i], &v)) return nullptr;
     argv.push_back(v);
   }
   Local<Value> recv = D(self)->holder ? D(self)->holder->Get(inst->isolate())
@@ -1075,12 +1027,27 @@ PyObject* NodeObj_call_impl(NodeObj* self, PyObject* args, PyObject* kwargs, boo
 }
 
 PyObject* NodeObj_call(NodeObj* self, PyObject* args, PyObject* kwargs) {
-  return NodeObj_call_impl(self, args, kwargs, false);
+  if (kwargs && PyDict_GET_SIZE(kwargs) > 0) {
+    PyErr_SetString(PyExc_TypeError, "JavaScript functions do not take keyword arguments");
+    return nullptr;
+  }
+  Py_ssize_t n = PyTuple_GET_SIZE(args);
+  PyObject* const* p = n ? &PyTuple_GET_ITEM(args, 0) : nullptr;
+  return NodeObj_call_vec(self, p, n, nullptr, false);
 }
 
 PyObject* NodeObj_call_method(NodeObj* self, PyObject* args) {
-  return NodeObj_call_impl(self, args, nullptr, false);
+  Py_ssize_t n = PyTuple_GET_SIZE(args);
+  PyObject* const* p = n ? &PyTuple_GET_ITEM(args, 0) : nullptr;
+  return NodeObj_call_vec(self, p, n, nullptr, false);
 }
+
+#ifdef Py_tp_vectorcall
+PyObject* NodeObj_vectorcall(PyObject* self, PyObject* const* args, size_t nargsf, PyObject* kwnames) {
+  return NodeObj_call_vec(reinterpret_cast<NodeObj*>(self), args,
+                          static_cast<Py_ssize_t>(PyVectorcall_NARGS(nargsf)), kwnames, false);
+}
+#endif
 
 PyObject* NodeObj_wait(NodeObj* self, PyObject*) {
   if (!NodeObjCheck(self)) return nullptr;
@@ -1180,6 +1147,9 @@ PyType_Slot NodeObj_slots[] = {
     {Py_tp_repr, (void*)NB_LOCKED(NodeObj_repr)},
     {Py_tp_str, (void*)NB_LOCKED(NodeObj_str)},
     {Py_tp_call, (void*)NB_LOCKED(NodeObj_call)},
+#ifdef Py_tp_vectorcall
+    {Py_tp_vectorcall, (void*)NB_LOCKED(NodeObj_vectorcall)},
+#endif
     {Py_tp_getattro, (void*)NB_LOCKED(NodeObj_getattro)},
     {Py_tp_setattro, (void*)NB_LOCKED(NodeObj_setattro)},
     {Py_mp_subscript, (void*)NB_LOCKED(NodeObj_subscript)},
@@ -1187,7 +1157,8 @@ PyType_Slot NodeObj_slots[] = {
     {Py_tp_doc, (void*)"Proxy for a JavaScript object living in a NodeInterpreter."},
     {0, nullptr}};
 
-PyType_Spec NodeObj_spec = {"nodebridge.NodeObject", 0 /* set in Module_exec */, 0,
+PyType_Spec NodeObj_spec = {"nodebridge.NodeObject",
+                            static_cast<int>(sizeof(NodeObj)), 0,
                             Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_IMMUTABLETYPE |
                                 Py_TPFLAGS_DISALLOW_INSTANTIATION,  // only created by the bridge
                             NodeObj_slots};
@@ -1231,13 +1202,6 @@ int Module_exec(PyObject* m) {
   }
   ModState* st = static_cast<ModState*>(PyModule_GetState(m));
   if (!st) return -1;
-#if NB_USE_TYPE_DATA
-  Interp_spec.basicsize = SpecBasicSize(sizeof(InterpData));
-  NodeObj_spec.basicsize = SpecBasicSize(sizeof(NodeData));
-#else
-  Interp_spec.basicsize = SpecBasicSize(static_cast<InterpObj*>(nullptr));
-  NodeObj_spec.basicsize = SpecBasicSize(static_cast<NodeObj*>(nullptr));
-#endif
   st->interp_type = reinterpret_cast<PyTypeObject*>(PyType_FromModuleAndSpec(m, &Interp_spec, nullptr));
   st->nodeobj_type = reinterpret_cast<PyTypeObject*>(PyType_FromModuleAndSpec(m, &NodeObj_spec, nullptr));
   st->jserror = PyErr_NewExceptionWithDoc(
@@ -1248,9 +1212,7 @@ int Module_exec(PyObject* m) {
       PyModule_AddObjectRef(m, "NodeInterpreter", reinterpret_cast<PyObject*>(st->interp_type)) < 0 ||
       PyModule_AddObjectRef(m, "NodeObject", reinterpret_cast<PyObject*>(st->nodeobj_type)) < 0 ||
       PyModule_AddObjectRef(m, "JSError", st->jserror) < 0 ||
-      PyModule_AddStringConstant(m, "NODE_VERSION", NODE_VERSION) < 0 ||
-      PyModule_AddIntConstant(m, "_LIMITED_API", Py_LIMITED_API) < 0 ||
-      PyModule_AddStringConstant(m, "_LAYOUT", NB_USE_TYPE_DATA ? "type-data" : "object-head") < 0) {
+      PyModule_AddStringConstant(m, "NODE_VERSION", NODE_VERSION) < 0) {
     return -1;  // state is released by m_clear/m_free when the half-built module dies
   }
   return 0;
@@ -1280,50 +1242,12 @@ int Module_clear(PyObject* m) {
 
 void Module_free(void* m) { Module_clear(static_cast<PyObject*>(m)); }
 
-#if defined(Py_LIMITED_API) && Py_LIMITED_API + 0 >= 0x030F0000
-// ---- Stable ABI 3.15+ (abi3t, PEP 803): PEP 793 export hook ------------------------
-// PyModuleDef / PyModuleDef_Base are opaque under abi3t, so the module is described by a
-// static PySlot array returned from PyModExport_nodebridge. Built for abi3 *and* abi3t at
-// once (Py_LIMITED_API + Py_TARGET_ABI3T), the same binary loads on 3.15+ GIL and
-// free-threaded interpreters.
-PyABIInfo_VAR(abi_info);
-
-#define NB_SLOT_PTR(id, ptr) {(id), PySlot_STATIC, {0}, {const_cast<void*>(static_cast<const void*>(ptr))}}
-#define NB_SLOT_FUNC(id, fn) {(id), 0, {0}, {.sl_func = reinterpret_cast<_Py_funcptr_t>(fn)}}
-#define NB_SLOT_SIZE(id, n) {(id), 0, {0}, {.sl_size = static_cast<Py_ssize_t>(n)}}
-#define NB_SLOT_INTPTR(id, v) {(id), PySlot_INTPTR, {0}, {(void*)(v)}}
-
-PySlot module_slots[] = {
-    NB_SLOT_PTR(Py_mod_abi, &abi_info),
-    NB_SLOT_PTR(Py_mod_name, "nodebridge"),
-    NB_SLOT_PTR(Py_mod_doc, "Embed Node.js (libnode) in Python"),
-    NB_SLOT_SIZE(Py_mod_state_size, sizeof(ModState)),
-    NB_SLOT_PTR(Py_mod_methods, module_methods),
-    NB_SLOT_FUNC(Py_mod_state_traverse, Module_traverse),
-    NB_SLOT_FUNC(Py_mod_state_clear, Module_clear),
-    NB_SLOT_FUNC(Py_mod_state_free, Module_free),
-    NB_SLOT_FUNC(Py_mod_exec, Module_exec),
-    // Node.js is process-global: main interpreter only.
-    NB_SLOT_INTPTR(Py_mod_multiple_interpreters, Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED),
-    // All entry points are serialised by g_bridge_mutex (see "Thread safety").
-    NB_SLOT_INTPTR(Py_mod_gil, Py_MOD_GIL_NOT_USED),
-    PySlot_END};
-
-}  // namespace
-
-PyMODEXPORT_FUNC PyModExport_nodebridge(void) {
-  if (PyABIInfo_Check(&abi_info, "nodebridge") < 0) return nullptr;
-  return module_slots;
-}
-
-#else
-// ---- Stable ABI 3.10+ (abi3): PEP 489 multi-phase init via PyModuleDef -------------
 PyModuleDef_Slot module_slots[] = {
     {Py_mod_exec, reinterpret_cast<void*>(Module_exec)},
-#if defined(Py_LIMITED_API) && Py_LIMITED_API + 0 >= 0x030C0000
+#if PY_VERSION_HEX >= 0x030C0000
     {Py_mod_multiple_interpreters, Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED},
 #endif
-#if defined(Py_LIMITED_API) && Py_LIMITED_API + 0 >= 0x030D0000
+#if PY_VERSION_HEX >= 0x030D0000
     {Py_mod_gil, Py_MOD_GIL_NOT_USED},
 #endif
     {0, nullptr}};
@@ -1341,4 +1265,3 @@ PyModuleDef module_def = {PyModuleDef_HEAD_INIT,
 }  // namespace
 
 PyMODINIT_FUNC PyInit_nodebridge(void) { return PyModuleDef_Init(&module_def); }
-#endif

@@ -21,25 +21,14 @@ jobs:
       prebuilt_tag: ${{ vars.NODEBRIDGE_LIBNODE_TAG || 'v26.14.0' }}
 
   nodebridge-windows:
-    name: nodebridge (windows, py${{ matrix.python }}, ${{ matrix.abi }})
+    name: nodebridge (windows, py${{ matrix.python }})
     needs: libnode
     runs-on: windows-2022
     strategy:
       fail-fast: false
       matrix:
-        # auto = pick by the building Python: 3.10/3.11 -> cp310-abi3 (PyObject_HEAD),
-        # 3.12+ -> cp312-abi3 (PEP 697), 3.15t -> abi3t (PEP 803, GIL must stay disabled).
-        # abi3-310 on 3.14 = the cp310-abi3 module running on a newer interpreter.
-        include:
-          - { python: "3.10",  abi: auto }
-          - { python: "3.11",  abi: auto }
-          - { python: "3.12",  abi: auto }
-          - { python: "3.14",  abi: auto }
-          - { python: "3.14",  abi: abi3-310 }
-          - { python: "3.15",  abi: auto }
-          - { python: "3.15t", abi: auto }
-    env:
-      NODEBRIDGE_ABI: ${{ matrix.abi }}
+        # One full-API, version-specific module per interpreter (incl. free-threaded).
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.13t", "3.14t", "3.15", "3.15t"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -71,22 +60,13 @@ jobs:
           cd "$RUNNER_TEMP" && python "$GITHUB_WORKSPACE/.github/scripts/smoke.py"
 
   nodebridge-linux:
-    name: nodebridge (linux, debian libnode, py${{ matrix.python }}, ${{ matrix.abi }})
+    name: nodebridge (linux, debian libnode, py${{ matrix.python }})
     runs-on: ubuntu-24.04
     container: debian:trixie                       # libnode-dev = Node.js 20.19 (libnode.so.115)
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { python: "3.10",  abi: auto }         # -> cp310-abi3 (PyObject_HEAD)
-          - { python: "3.11",  abi: auto }
-          - { python: "3.12",  abi: auto }         # -> cp312-abi3 (PEP 697)
-          - { python: "3.14",  abi: auto }
-          - { python: "3.14",  abi: abi3-310 }     # cp310-abi3 module on a newer interpreter
-          - { python: "3.15",  abi: auto }
-          - { python: "3.15t", abi: auto }         # -> abi3t (PEP 803); GIL must stay disabled
-    env:
-      NODEBRIDGE_ABI: ${{ matrix.abi }}
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.13t", "3.14t", "3.15", "3.15t"]
     steps:
       - name: Install toolchain + libnode + uv
         run: |
@@ -113,15 +93,6 @@ jobs:
           export PATH="$HOME/.local/bin:$PATH"
           uv pip install -p /tmp/venv/bin/python .
           cd /tmp && /tmp/venv/bin/python "$GITHUB_WORKSPACE/.github/scripts/smoke.py"
-      - name: The abi3t module also loads on GIL-enabled 3.15
-        if: matrix.python == '3.15t'
-        run: |
-          set -eux
-          export PATH="$HOME/.local/bin:$PATH"
-          uv python install 3.15
-          uv venv -p 3.15 /tmp/venv-gil
-          /tmp/venv-gil/bin/python test/test_interpreter.py -v
-
   nodebridge-macos:
     name: nodebridge (macos, homebrew libnode, py${{ matrix.python }})
     runs-on: macos-14
@@ -129,7 +100,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.12", "3.14"]   # 3.10 -> cp310-abi3, 3.12+ -> cp312-abi3
+        python: ["3.10", "3.12", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
