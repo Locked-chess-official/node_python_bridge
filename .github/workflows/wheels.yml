@@ -14,6 +14,18 @@
 # node.exe was added), it is bundled as nodebridge/node.exe next to libnode.dll and used by
 # `python -m nodebridge npm` for lifecycle scripts / node-gyp.
 #
+# node.dll: cmake-js addons (zeromq, ...) look for a module named node.dll before falling back to the
+# host exe (python.exe exports nothing). setup.py therefore generates a forwarder nodebridge/node.dll
+# (every export -> libnode.<name>, no code, no imports) plus its import library from the bundled
+# libnode.dll BEFORE the extension links, with the MSVC tools of the TARGET architecture
+# (tools/node_dll.py: cl /c, lib /DEF, link /DLL /NOENTRY /NODEFAULTLIB /IMPLIB), and links
+# nodebridge.pyd against that import library: the pyd imports node.dll, the loader brings in node.dll
+# and, through its forwarders, libnode.dll. check_wheel --require-node-dll verifies this.
+# The toolchain is resolved by setup.py itself, not from PATH: an already loaded vcvars of the same
+# target -> vswhere + vcvarsall.bat <x64 | x64_x86 | arm64> (x64 / x86 on windows-2022, arm64 native on
+# windows-11-arm) -> VC\Tools\MSVC\*\bin\Host*\<target>\link.exe. The "MSVC toolchain" step below
+# runs the same resolution + a real link first, so a runner without the tools fails early.
+#
 # The VC runtime DLLs imported by libnode.dll / node.exe / the extension (msvcp140*, vcruntime140*)
 # are copied at BUILD time from the MSVC redistributable (never from PATH) under mangled names
 # (msvcp140-<hash>.dll, delvewheel's scheme) into nodebridge/, and those binaries are patched to
@@ -49,6 +61,13 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           architecture: ${{ matrix.arch }}
+      - name: MSVC toolchain for node.dll (${{ matrix.arch }}) - resolve and link a probe
+        shell: pwsh
+        run: |
+          python tools/node_dll.py resolve --arch ${{ matrix.arch }}
+          if ($LASTEXITCODE) { exit 1 }
+          python tools/node_dll.py check --arch ${{ matrix.arch }}
+          if ($LASTEXITCODE) { exit 1 }
       - name: Build wheel + sdist (setup.py fetches the prebuilt libnode for ${{ matrix.arch }})
         shell: pwsh
         run: |
@@ -75,7 +94,7 @@ jobs:
           Copy-Item repaired\*.whl dist\
           Copy-Item rawdist\*.tar.gz dist\        # sdist, unchanged
           Get-ChildItem dist
-      - name: Check tag and contents (libnode.dll bundled unrenamed, headers + npm bundled)
+      - name: Check tag and contents (libnode.dll bundled unrenamed, node.dll forwarder, headers + npm bundled)
         shell: pwsh
         run: |
           $v = "${{ matrix.python }}"
@@ -86,7 +105,7 @@ jobs:
           $exeArgs = @()
           if (Get-ChildItem build\libnode-prebuilt\*\out\Release\node.exe -ErrorAction SilentlyContinue) { $exeArgs = @('--require-node-exe') }
           else { echo "::warning::the fetched libnode release has no node.exe; the wheel will not bundle nodebridge/node.exe" }
-          python .github/scripts/check_wheel.py dist libnode.dll "$tag-${{ matrix.arch == 'x64' && 'win_amd64' || matrix.arch == 'x86' && 'win32' || 'win_arm64' }}" --platform ${{ matrix.arch == 'x64' && 'win_amd64' || matrix.arch == 'x86' && 'win32' || 'win_arm64' }} --node-sdk --vcruntime @exeArgs
+          python .github/scripts/check_wheel.py dist libnode.dll "$tag-${{ matrix.arch == 'x64' && 'win_amd64' || matrix.arch == 'x86' && 'win32' || 'win_arm64' }}" --platform ${{ matrix.arch == 'x64' && 'win_amd64' || matrix.arch == 'x86' && 'win32' || 'win_arm64' }} --node-sdk --vcruntime --require-node-dll @exeArgs
       - name: Smoke test in a fresh venv of the building Python (no NODE_SOURCE_DIR)
         shell: pwsh
         run: |

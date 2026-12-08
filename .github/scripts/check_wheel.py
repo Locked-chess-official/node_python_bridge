@@ -2,7 +2,7 @@
 
     python .github/scripts/check_wheel.py <dist-dir> <libnode-glob | none> [tag-substring]
                                           [--platform win_amd64|win32|win_arm64] [--node-sdk]
-                                          [--require-node-exe]
+                                          [--require-node-exe] [--require-node-dll]
 
 `none` asserts that NO libnode is bundled (Linux/macOS wheels link the system libnode).
 `tag-substring` is a fragment of the wheel tag, e.g. cp310-cp310 or cp314-cp314t.
@@ -13,6 +13,12 @@
              nodebridge/libnode.dll, not renamed / moved by a repair tool).
 --require-node-exe  fail unless nodebridge/node.exe is bundled (libnode trees from
              windows_node_build releases that contain out/Release/node.exe).
+--require-node-dll  fail unless nodebridge/node.dll (the export-forwarder to libnode.dll that cmake-js
+             addons such as zeromq need) is bundled. Whenever a node.dll is present it must be exactly
+             nodebridge/node.dll next to nodebridge/libnode.dll, import nothing, have the machine type
+             of libnode.dll and forward every export of libnode.dll to `libnode.<same name>`.
+             The extension module must import node.dll (not libnode.dll directly) and
+             _node_runtime.LINKS_NODE_DLL must be true.
 For Windows wheels the bundled libnode must be exactly `nodebridge/libnode.dll` (never renamed or
 moved into a *.libs directory by a wheel repair tool).
 """
@@ -31,6 +37,7 @@ ap.add_argument("expect", nargs="?")
 ap.add_argument("--platform", choices=["win_amd64", "win32", "win_arm64"])
 ap.add_argument("--node-sdk", action="store_true")
 ap.add_argument("--require-node-exe", action="store_true")
+ap.add_argument("--require-node-dll", action="store_true")
 ap.add_argument("--vcruntime", action="store_true",
                 help="assert the mangled VC runtime (msvcp140-<hash>.dll ...) is bundled in nodebridge/")
 a = ap.parse_args()
@@ -198,3 +205,50 @@ if a.vcruntime:
                 assert ver[:2] >= (14, 40), f"{base} file version {'.'.join(map(str, ver))} < 14.40"
                 print(f"  {base}: file version {'.'.join(map(str, ver))}")
     print("OK: mangled VC runtime bundled in nodebridge/:", ", ".join(sorted(mangled_names_)))
+
+# node.dll: generated at build time from the bundled libnode.dll (tools/node_dll.py)
+if a.require_node_dll or any(n.rsplit("/", 1)[-1].lower() == "node.dll" for n in names):
+    import tempfile
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+    import node_dll as nd  # noqa: E402
+
+    stray = [n for n in names if re.fullmatch(r"node(-[0-9a-f]+)?\.dll", n.rsplit("/", 1)[-1], re.I)
+             and n != "nodebridge/node.dll"]
+    assert not stray, f"node.dll must be exactly nodebridge/node.dll (next to libnode.dll): {stray}"
+    if "nodebridge/node.dll" not in names:
+        raise AssertionError("nodebridge/node.dll missing (--require-node-dll)")
+    assert "nodebridge/libnode.dll" in names, "nodebridge/node.dll needs nodebridge/libnode.dll beside it"
+    with zipfile.ZipFile(whl) as z4, tempfile.TemporaryDirectory() as td:
+        (Path(td) / "node.dll").write_bytes(z4.read("nodebridge/node.dll"))
+        (Path(td) / "libnode.dll").write_bytes(z4.read("nodebridge/libnode.dll"))
+        problems = nd.node_dll_problems(Path(td) / "node.dll", Path(td) / "libnode.dll",
+                                        {"win_amd64": "x64", "win32": "x86", "win_arm64": "arm64"}.get(
+                                            next((p for p in ("win_amd64", "win32", "win_arm64")
+                                                  if whl.name.endswith(f"-{p}.whl")), ""), None))
+        assert not problems, "invalid nodebridge/node.dll: " + "; ".join(problems)
+        info = nd.PEInfo(Path(td) / "node.dll")
+        has_flag = None
+        if "nodebridge/_node_runtime.py" in names:
+            for node in ast.parse(z4.read("nodebridge/_node_runtime.py").decode("utf-8")).body:
+                if isinstance(node, ast.Assign) and len(node.targets) == 1 and \
+                        getattr(node.targets[0], "id", None) == "HAS_NODE_DLL":
+                    has_flag = ast.literal_eval(node.value)
+        assert has_flag is True, f"_node_runtime.HAS_NODE_DLL is {has_flag!r} but nodebridge/node.dll is bundled"
+        links_flag = None
+        for node in ast.parse(z4.read("nodebridge/_node_runtime.py").decode("utf-8")).body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and \
+                    getattr(node.targets[0], "id", None) == "LINKS_NODE_DLL":
+                links_flag = ast.literal_eval(node.value)
+        import vcruntime_bundle as vcb_  # noqa: E402
+        (Path(td) / "ext.pyd").write_bytes(z4.read(mods[0]))
+        pyd_imports = {d.lower() for d in vcb_.pe_imports(Path(td) / "ext.pyd")}
+        links_node = "node.dll" in pyd_imports
+        assert links_node == bool(links_flag), \
+            f"extension imports node.dll = {links_node} but _node_runtime.LINKS_NODE_DLL = {links_flag!r}"
+        if a.require_node_dll:
+            assert links_node, f"{mods[0]} must import node.dll (linked against the node.dll import library); imports: {sorted(pyd_imports)}"
+        assert not (links_node and "libnode.dll" in pyd_imports), \
+            f"{mods[0]} imports both node.dll and libnode.dll: {sorted(pyd_imports)}"
+    print(f"OK: nodebridge/node.dll bundled: {len(info.exports)} exports, all forwarders to libnode.<name>, "
+          f"{info.arch}, no imports; the extension imports "
+          f"{'node.dll' if links_node else 'libnode.dll (run-time preload fallback)'}")

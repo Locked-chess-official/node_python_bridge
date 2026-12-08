@@ -70,11 +70,13 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import embed_js  # noqa: E402
 import fetch_libnode  # noqa: E402
+import node_dll  # noqa: E402
 import vcruntime_bundle  # noqa: E402
 from find_node import find_node, runtime_name, windows_shared_tree_available  # noqa: E402
 
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
+NODE_DLL_BUILD = ROOT / "build" / "node-dll"      # scratch + node_fwd.lib (import library of node.dll)
 GEN_DIR = ROOT / "build" / "gen"
 PKG_SRC = ROOT / "src" / "nodebridge"
 RUNTIME_INFO = "_node_runtime.py"
@@ -363,6 +365,9 @@ class NodeBuildExt(build_ext):
                   "bundled on Linux/macOS (it is linked from the system at run time)")
         embed_js.generate(GEN_DIR / "nodebridge_js.h")
         debug = os.environ.get("NODEBRIDGE_DEBUG", "") not in ("", "0")
+        # forwarder node.dll + its import library: the extension is linked against node.dll, so the
+        # loader brings node.dll (and through its forwarders libnode.dll) in with the extension.
+        self._node_implib = self._prepare_node_dll(node) if IS_WIN else None
 
         for ext in self.extensions:
             # /usr/include etc. are compiler defaults; passing them as -I breaks #include_next
@@ -380,7 +385,9 @@ class NodeBuildExt(build_ext):
                 if debug:
                     ext.extra_compile_args += ["/Zi"]
                     ext.extra_link_args += ["/DEBUG"]
-                ext.extra_objects += [node.library]          # libnode.lib (import library)
+                # node_fwd.lib (import library of the forwarder node.dll) when it could be generated,
+                # else libnode.lib (then node.dll, if any, is preloaded at run time)
+                ext.extra_objects += [self._node_implib or node.library]
             else:
                 ext.extra_compile_args += ["-std=c++20", "-fPIC", "-Wno-unused-parameter",
                                            "-Wno-deprecated-declarations"]
@@ -423,6 +430,81 @@ class NodeBuildExt(build_ext):
         if node.kind != "shared":
             return []                       # static libnode is linked into the module
         return [Path(f) for f in (node.runtime_files or [node.library])]
+
+    def _prepare_node_dll(self, node) -> str | None:
+        """Generate the forwarder node.dll and its import library BEFORE the extension links.
+
+        Returns the import library to link against, or None (-> libnode.lib + run-time preload).
+        self._node_dll_file is the generated node.dll:
+          bundled   build/node-dll/node.dll (copied into the package by _ship_runtime); a failure
+                    aborts the build unless NODEBRIDGE_BUNDLE_NODE_DLL=0
+          link/dev  <tree>/out/Release/node.dll beside the linked libnode.dll, regenerated only when
+                    missing or its export set no longer matches libnode.dll; failures only warn."""
+        self._node_dll_file = None
+        files = self._runtime_files(node)
+        if node.kind != "shared" or not files:
+            return None
+        libnode_src = files[0]
+        bundled = bundle_runtime()
+        if not node_dll.enabled():
+            print(f"[nodebridge] {node_dll.DISABLE_ENV}=0: no node.dll; the extension links libnode.lib "
+                  "(cmake-js addons such as zeromq will not load in-process)")
+            return None
+        if libnode_src.name.lower() != "libnode.dll":
+            print(f"[nodebridge] note: runtime library is {libnode_src.name}, not libnode.dll: no node.dll")
+            return None
+        implib = NODE_DLL_BUILD / "node_fwd.lib"
+        target = (NODE_DLL_BUILD / "node.dll") if bundled else (libnode_src.parent / "node.dll")
+        try:
+            state, info = node_dll.ensure_node_dll(libnode_src, target, implib)
+        except (node_dll.NodeDllError, OSError, ValueError) as e:
+            if bundled:
+                raise SystemExit(
+                    f"[nodebridge] error: cannot build the forwarder node.dll for {libnode_src}:\n{e}\n"
+                    f"Run on Windows with the MSVC build tools for the target architecture, or set "
+                    f"{node_dll.DISABLE_ENV}=0 to build a wheel without node.dll.")
+            print(f"[nodebridge] warning: no node.dll for {libnode_src.parent} ({e}); continuing without "
+                  "it: the extension links libnode.lib and cmake-js addons such as zeromq will not load "
+                  f"in-process. Install the MSVC build tools or set {node_dll.DISABLE_ENV}=0 to silence this.")
+            if node_dll.node_dll_is_current(target, libnode_src):
+                # the tree already has a matching node.dll: keep it for the run-time preload fallback
+                print(f"[nodebridge] note: {target} matches libnode.dll; it is preloaded at run time")
+                self._node_dll_file = target
+            return None
+        print(f"[nodebridge] node.dll ({state}): {target} ({info['exports']} forwarded exports); "
+              f"the extension links {implib}")
+        self._node_dll_file = target
+        return str(implib)
+
+    def _ship_node_dll(self, libnode_src: Path, dest_dir: Path, bundled: bool, in_source: bool):
+        """Put node.dll where the loader finds it. Returns (available, recorded path for link mode).
+
+        bundled: copied into dest_dir (nodebridge/node.dll), next to libnode.dll; never touched by the
+            VC-runtime patching (it imports nothing).
+        link/dev: the tree's own node.dll stays where it is (recorded as NODE_DLL; the package
+            directory is added with os.add_dll_directory at import time); in-place dev builds also
+            link it into the package directory like libnode.dll."""
+        dst = dest_dir / "node.dll"
+        src = getattr(self, "_node_dll_file", None)
+        if src is None:
+            if dst.exists() or dst.is_symlink():
+                print(f"[nodebridge] removing stale {dst}")
+                _remove(dst)
+            return False, None
+        if bundled:
+            if dst.is_symlink() or (dst.exists() and _same_file(src, dst)):
+                _remove(dst)
+            _copy_if_changed(src, dst)
+            print(f"[nodebridge] bundled node.dll: {src} -> {dst}")
+            return True, None
+        if in_source and src.parent.resolve() != dest_dir.resolve():
+            what = link_file(src, dst)
+            if what:
+                print(f"[nodebridge] {what}: {dst} -> {src}")
+        elif dst.exists() or dst.is_symlink():
+            print(f"[nodebridge] removing stale {dst} (link mode)")
+            _remove(dst)
+        return True, str(src)
 
     def _ship_runtime(self, dest_dir: Path, in_source: bool):
         """Put libnode next to the extension (copy) or reference it (link mode).
@@ -501,6 +583,13 @@ class NodeBuildExt(build_ext):
         else:
             recorded_npm = npm_dir(node)
 
+        # node.dll: export-forwarder to libnode.dll, generated from the libnode.dll that is actually
+        # linked / bundled (tools/node_dll.py). cmake-js addons (zeromq, ...) look for a module named
+        # node.dll; without it they fall back to python.exe's (empty) export table and crash.
+        has_node_dll, recorded_node_dll = False, None
+        if IS_WIN and node.kind == "shared" and files:
+            has_node_dll, recorded_node_dll = self._ship_node_dll(files[0], dest_dir, bundled, in_source)
+
         # VC runtime (msvcp140*, vcruntime140*): copied from the MSVC redistributable under mangled
         # names and the bundled binaries are patched to import the mangled names, so no other
         # msvcp140.dll (PATH, another package) can be picked up. See tools/vcruntime_bundle.py.
@@ -543,7 +632,14 @@ class NodeBuildExt(build_ext):
                 f"NODE_EXE = {recorded_exe!r}   # node executable of the linked tree (link mode)\n"
                 f"BUNDLED_NODE_EXE = {bundled_exe!r}   # nodebridge/node.exe shipped in the package\n"
                 "# mangled VC runtime DLLs copied next to libnode.dll (bundled mode)\n"
-                f"VCRUNTIME_DLLS = {vcruntime_dlls!r}\n")
+                f"VCRUNTIME_DLLS = {vcruntime_dlls!r}\n"
+                "# forwarder node.dll (see tools/node_dll.py): shipped as nodebridge/node.dll (bundled)\n"
+                f"HAS_NODE_DLL = {bool(bundled and has_node_dll)!r}\n"
+                "# link/dev mode: node.dll generated beside the linked tree's libnode.dll\n"
+                f"NODE_DLL = {recorded_node_dll!r}\n"
+                "# True: the extension imports node.dll (linked against its import library), so it is\n"
+                "# loaded by the loader and needs no run-time preload; False: it imports libnode.dll\n"
+                f"LINKS_NODE_DLL = {bool(has_node_dll and getattr(self, '_node_implib', None))!r}\n")
         if not info.exists() or info.read_text(encoding="utf-8") != text:
             info.write_text(text, encoding="utf-8")
 

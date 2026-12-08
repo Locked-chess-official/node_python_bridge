@@ -19,6 +19,7 @@
 #include <uv.h>
 #include <v8.h>
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -28,6 +29,25 @@ namespace nodebridge {
 // Initialise Node.js for this process (idempotent). Returns the shared
 // platform, or nullptr and fills *error.
 node::MultiIsolatePlatform* EnsureNodeProcess(std::string* error);
+
+// Exit-time drain budget in seconds. `requested` >= 0 wins; otherwise the
+// NODEBRIDGE_EXIT_TIMEOUT environment variable (default 5). 0 = wait forever.
+double ExitTimeoutSeconds(double requested);
+
+// How NodeInstance::Drain / Close wind the environment down (node.exe-style).
+struct ShutdownOptions {
+  double timeout = -1;  // seconds; < 0 -> ExitTimeoutSeconds() default, 0 -> no limit
+  // Optional hooks to leave/re-enter the Python GIL around the event-loop spin
+  // (JS -> Python callbacks use PyGILState_Ensure, so this is safe). Empty = keep it.
+  std::function<void*()> release_gil;
+  std::function<void(void*)> acquire_gil;
+};
+
+struct ShutdownInfo {
+  int exit_code = 0;          // process.exitCode / process.exit(code) as node.exe would exit
+  bool exited_by_js = false;  // process.exit() (or Python-side close) ended the run
+  bool timed_out = false;     // the drain hit the timeout and was cut short via node::Stop
+};
 
 // Result of anything that executes JavaScript.
 struct Outcome {
@@ -93,7 +113,18 @@ class NodeInstance {
   v8::Local<v8::Object> global() const;
   v8::Local<v8::String> Str(const std::string& s) const;
 
-  // Tear down the environment (emits process 'exit'). Safe to call twice.
+  // node.exe's exit sequence (node::SpinEventLoop): run the loop dry, emit
+  // 'beforeExit' (re-spinning while it schedules work), then 'exit'. The drain
+  // is cut short with node::Stop() after `opt.timeout`. Idempotent; leaves the
+  // instance stopped (not alive) but not yet disposed.
+  const ShutdownInfo& Drain(const ShutdownOptions& opt);
+  bool draining() const { return draining_; }
+  const ShutdownInfo& shutdown_info() const { return info_; }
+  // Ask a running drain (or any run) to stop as soon as possible (thread-safe w.r.t. V8).
+  void RequestStop();
+
+  // Drain (if not drained yet), then clean up and dispose the environment, isolate
+  // and loop. Safe to call twice.
   void Close();
 
  private:
@@ -110,7 +141,10 @@ class NodeInstance {
   node::Environment* env_ = nullptr;
   v8::Global<v8::Object> bridge_;
   bool stopped_ = false;
+  bool drained_ = false;
+  bool draining_ = false;
   int exit_code_ = 0;
+  ShutdownInfo info_;
 };
 
 }  // namespace nodebridge

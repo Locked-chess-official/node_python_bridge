@@ -1,8 +1,13 @@
 // nodewrapper.cc -- see include/nodewrapper.h for the design overview.
 #include "nodewrapper.h"
 
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdlib>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 
 // Generated at build time from src/js/bootstrap.js and third_party/acorn/*.js
@@ -217,19 +222,111 @@ std::unique_ptr<NodeInstance> NodeInstance::Create(const std::string& base_dir,
 
 NodeInstance::~NodeInstance() { Close(); }
 
-void NodeInstance::Close() {
-  if (!setup_) return;
+double ExitTimeoutSeconds(double requested) {
+  if (requested >= 0) return requested;
+  constexpr double kDefault = 5.0;
+  const char* s = std::getenv("NODEBRIDGE_EXIT_TIMEOUT");
+  if (!s || !*s) return kDefault;
+  char* end = nullptr;
+  double v = std::strtod(s, &end);
+  if (end == s || *end != '\0' || std::isnan(v) || v < 0) return kDefault;
+  if (v > 1e9) return 0;  // effectively unlimited
+  return v;
+}
+
+namespace {
+// Calls node::Stop(env) once `seconds` have elapsed unless Finish() comes first.
+// node::Stop is safe from any thread: it terminates JS execution and wakes the loop.
+class DrainWatchdog {
+ public:
+  DrainWatchdog(node::Environment* env, double seconds) {
+    if (seconds <= 0) return;
+    thread_ = std::thread([this, env, seconds] {
+      std::unique_lock<std::mutex> lock(mutex_);
+      if (!cv_.wait_for(lock, std::chrono::duration<double>(seconds), [this] { return done_; })) {
+        fired_ = true;
+        node::Stop(env);
+      }
+    });
+  }
+  // Joins the thread; returns true if the timeout fired.
+  bool Finish() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      done_ = true;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+    return fired_;
+  }
+  ~DrainWatchdog() { Finish(); }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool done_ = false;
+  bool fired_ = false;
+  std::thread thread_;
+};
+}  // namespace
+
+void NodeInstance::RequestStop() {
+  if (!setup_ || !env_) return;
+  stopped_ = true;
+  node::Stop(env_);
+}
+
+const ShutdownInfo& NodeInstance::Drain(const ShutdownOptions& opt) {
+  if (!setup_ || drained_ || draining_) return info_;
+  if (stopped_ || bridge_.IsEmpty()) {
+    // process.exit() already ran, or the bootstrap never completed: nothing to drain.
+    drained_ = true;
+    info_.exited_by_js = stopped_;
+    info_.exit_code = exit_code_;
+    stopped_ = true;
+    return info_;
+  }
+  draining_ = true;
   {
     Scope scope(this);
-    if (!stopped_ && !bridge_.IsEmpty()) {
+    {
+      // From here on uncaught errors are reported like node.exe does (stderr + exit 1).
       TryCatch tc(isolate_);
-      node::EmitProcessExit(env_);  // run process.on('exit') listeners
+      CallHelper("beginShutdown", {});
     }
-    bridge_.Reset();
-    node::Stop(env_);
+    DrainWatchdog watchdog(env_, ExitTimeoutSeconds(opt.timeout));
+    void* token = opt.release_gil ? opt.release_gil() : nullptr;
+    // EmitProcessBeforeExit / uv_run / re-spin while alive / EmitProcessExit.
+    v8::Maybe<int> r = node::SpinEventLoop(env_);
+    bool fired = watchdog.Finish();
+    if (opt.acquire_gil) opt.acquire_gil(token);
+    if (r.IsJust()) {
+      exit_code_ = r.FromJust();  // honours process.exitCode
+      info_.exit_code = exit_code_;
+    } else if (fired) {
+      info_.timed_out = true;
+      exit_code_ = info_.exit_code = 1;
+    } else {
+      info_.exited_by_js = true;  // process.exit(code) / Python-side close during the drain
+      info_.exit_code = exit_code_;
+    }
   }
   stopped_ = true;
-  setup_.reset();  // disposes environment, context, loop and isolate
+  draining_ = false;
+  drained_ = true;
+  return info_;
+}
+
+void NodeInstance::Close() {
+  if (!setup_) return;
+  Drain(ShutdownOptions());  // no-op when already drained / stopped
+  {
+    Scope scope(this);
+    bridge_.Reset();
+    node::Stop(env_);  // cleanup hooks run in FreeEnvironment below
+  }
+  stopped_ = true;
+  setup_.reset();  // FreeEnvironment: cleanup hooks + AtExit, then isolate/loop disposal
   env_ = nullptr;
   isolate_ = nullptr;
 }

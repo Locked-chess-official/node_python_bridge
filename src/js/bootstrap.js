@@ -42,7 +42,21 @@ Object.defineProperty(globalThis, 'require', {
 // rejection in the default 'throw' mode) must not kill the host process.
 // We queue them and the C++ side rethrows them into Python.
 const uncaught = [];
-process.on('uncaughtException', (err) => { uncaught.push(err); });
+// While the host is shutting down (Drain: node.exe-style exit sequence) nobody will
+// rethrow into Python any more, so behave like node.exe: print the error to stderr and
+// exit with code 1 -- unless the program installed its own 'uncaughtException' listener.
+let shuttingDown = false;
+function reportFatal(err) {
+  let text;
+  try { text = (err && err.stack) ? String(err.stack) : `Uncaught ${String(err)}`; } catch { text = 'Uncaught exception'; }
+  try { process._rawDebug(text); } catch {}
+}
+process.on('uncaughtException', (err) => {
+  if (!shuttingDown) { uncaught.push(err); return; }
+  if (process.listenerCount('uncaughtException') > 1) return;  // handled by user code
+  reportFatal(err);
+  process.exit(1);
+});
 
 let counter = 0;
 const identRe = /^[\p{ID_Start}$_][\p{ID_Continue}$\u200c\u200d]*$/u;
@@ -364,6 +378,10 @@ return {
       if (setter) { setter(value); return; }
     }
     globalThis[name] = value;
+  },
+  beginShutdown: () => {
+    shuttingDown = true;
+    for (const err of uncaught.splice(0)) reportFatal(err);
   },
   takeUncaught: () => (uncaught.length ? { error: uncaught.shift() } : undefined),
   describeError: (e) => {

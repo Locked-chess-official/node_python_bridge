@@ -63,6 +63,9 @@ struct InterpData {
   NodeInstance* inst;
   std::unordered_set<NodeObj*>* objects;  // live NodeObjects of this interpreter
   std::string* base_dir;
+  int exit_code;       // set by the shutdown drain (valid when has_exit_code)
+  bool has_exit_code;
+  bool timed_out;      // the exit drain hit NODEBRIDGE_EXIT_TIMEOUT / timeout=
 };
 
 struct NodeData {
@@ -142,6 +145,9 @@ struct PendingRelease {
   std::string* base_dir;
 };
 std::vector<PendingRelease> g_pending;
+// Interpreters that are still open, so the atexit hook can shut them all down the way
+// node.exe does. Protected by g_side_mutex (never held across calls into Node/Python).
+std::unordered_set<InterpObj*> g_live_interps;
 
 void DrainPending();  // needs D(), defined after the payload accessors
 
@@ -503,9 +509,32 @@ void DrainPending() {
   }
 }
 
-void InterpRelease(InterpObj* self) {
-  if (!D(self)->inst) return;
+// Shut an interpreter down. The Node.js environment first runs node.exe's exit
+// sequence (event loop to completion, 'beforeExit', 'exit'; bounded by `timeout`, see
+// NODEBRIDGE_EXIT_TIMEOUT), then its V8 handles are released and the environment is
+// disposed. With release_gil the GIL is left while the loop spins (explicit shutdown
+// APIs and atexit); tp_dealloc and the deferred path must keep it (see "Thread safety").
+void InterpRelease(InterpObj* self, double timeout = -1, bool release_gil = false) {
+  NodeInstance* inst = D(self)->inst;
+  if (!inst) return;
+  if (inst->draining()) {  // close() called from a JS callback during the drain
+    inst->RequestStop();
+    return;
+  }
   DrainPending();  // queued handles may belong to this isolate
+  if (inst->isolate() != nullptr) {
+    nodebridge::ShutdownOptions opt;
+    opt.timeout = timeout;
+    if (release_gil) {
+      opt.release_gil = []() -> void* { return PyEval_SaveThread(); };
+      opt.acquire_gil = [](void* ts) { PyEval_RestoreThread(static_cast<PyThreadState*>(ts)); };
+    }
+    const nodebridge::ShutdownInfo& info = inst->Drain(opt);
+    D(self)->exit_code = info.exit_code;
+    D(self)->has_exit_code = true;
+    D(self)->timed_out = info.timed_out;
+    DrainPending();  // handles released by callbacks that ran during the drain
+  }
   if (D(self)->inst->isolate() != nullptr) {
     NodeInstance::Scope scope(D(self)->inst);
     std::lock_guard<std::mutex> side(g_side_mutex);
@@ -513,6 +542,10 @@ void InterpRelease(InterpObj* self) {
       if (D(o)->value) { D(o)->value->Reset(); delete D(o)->value; D(o)->value = nullptr; }
       if (D(o)->holder) { D(o)->holder->Reset(); delete D(o)->holder; D(o)->holder = nullptr; }
     }
+  }
+  {
+    std::lock_guard<std::mutex> side(g_side_mutex);
+    g_live_interps.erase(self);
   }
   delete D(self)->inst;  // NodeInstance::Close()
   D(self)->inst = nullptr;
@@ -584,6 +617,10 @@ PyObject* Interp_new(PyTypeObject* type, PyObject* args, PyObject* kwargs) {
   D(self)->inst = inst.release();
   D(self)->objects = new std::unordered_set<NodeObj*>();
   D(self)->base_dir = new std::string(base);
+  {
+    std::lock_guard<std::mutex> side(g_side_mutex);
+    g_live_interps.insert(self);
+  }
   return reinterpret_cast<PyObject*>(self);
 }
 
@@ -599,6 +636,7 @@ void Interp_dealloc(InterpObj* self) {
     g_bridge_mutex.unlock();
   } else {
     std::lock_guard<std::mutex> side(g_side_mutex);
+    g_live_interps.erase(self);
     g_pending.push_back({nullptr, nullptr, nullptr, D(self)->inst, D(self)->objects, D(self)->base_dir});
   }
   D(self)->inst = nullptr;
@@ -784,8 +822,38 @@ PyObject* Interp_spin(InterpObj* self, PyObject*) {
   Py_RETURN_NONE;
 }
 
-PyObject* Interp_close(InterpObj* self, PyObject*) {
-  InterpRelease(self);
+// timeout=None -> NODEBRIDGE_EXIT_TIMEOUT (default 5 s); 0 -> wait forever.
+bool ParseTimeout(PyObject* t, double* out) {
+  *out = -1;
+  if (t == Py_None) return true;
+  double v = PyFloat_AsDouble(t);
+  if (v == -1.0 && PyErr_Occurred()) return false;
+  if (std::isnan(v) || v < 0) {
+    PyErr_SetString(PyExc_ValueError, "timeout must be a non-negative number of seconds or None");
+    return false;
+  }
+  *out = v;
+  return true;
+}
+
+PyObject* Interp_close(InterpObj* self, PyObject* args, PyObject* kwargs) {
+  static const char* kwlist[] = {"timeout", nullptr};
+  PyObject* t = Py_None;
+  if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|O:close", const_cast<char**>(kwlist), &t)) return nullptr;
+  double timeout;
+  if (!ParseTimeout(t, &timeout)) return nullptr;
+  InterpRelease(self, timeout, /*release_gil=*/true);
+  Py_RETURN_NONE;
+}
+
+PyObject* Interp_shutdown(InterpObj* self, PyObject* args, PyObject* kwargs) {
+  static const char* kwlist[] = {"timeout", nullptr};
+  PyObject* t = Py_None;
+  if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|O:shutdown", const_cast<char**>(kwlist), &t)) return nullptr;
+  double timeout;
+  if (!ParseTimeout(t, &timeout)) return nullptr;
+  InterpRelease(self, timeout, /*release_gil=*/true);
+  if (D(self)->has_exit_code) return PyLong_FromLong(D(self)->exit_code);
   Py_RETURN_NONE;
 }
 
@@ -796,7 +864,7 @@ PyObject* Interp_enter(InterpObj* self, PyObject*) {
 }
 
 PyObject* Interp_exit(InterpObj* self, PyObject*) {
-  InterpRelease(self);
+  InterpRelease(self, -1, /*release_gil=*/true);
   Py_RETURN_FALSE;
 }
 
@@ -810,8 +878,11 @@ PyObject* Interp_get_exit_code(InterpObj* self, void*) {
   if (D(self)->inst && !D(self)->inst->alive() && D(self)->inst->isolate()) {
     return PyLong_FromLong(D(self)->inst->exit_code());
   }
+  if (!D(self)->inst && D(self)->has_exit_code) return PyLong_FromLong(D(self)->exit_code);
   Py_RETURN_NONE;
 }
+
+PyObject* Interp_get_timed_out(InterpObj* self, void*) { return PyBool_FromLong(D(self)->timed_out); }
 
 PyObject* Interp_repr(InterpObj* self) {
   return PyUnicode_FromFormat("<nodebridge.NodeInterpreter cwd='%s'%s>",
@@ -833,7 +904,13 @@ PyMethodDef Interp_methods[] = {
      "await import(spec) and return the module namespace"},
     {"spin_event_loop", (PyCFunction)(void (*)(void))NB_LOCKED(Interp_spin), METH_NOARGS,
      "run pending timers/I-O until the event loop is empty"},
-    {"close", (PyCFunction)(void (*)(void))NB_LOCKED(Interp_close), METH_NOARGS, "dispose the Node.js environment"},
+    {"close", (PyCFunction)(void (*)(void))NB_LOCKED(Interp_close), METH_VARARGS | METH_KEYWORDS,
+     "close(timeout=None)\n\nShut down like node.exe: run the event loop dry, emit 'beforeExit' (looping while it\n"
+     "schedules work) and 'exit', then dispose the environment. The drain is cut short after\n"
+     "`timeout` seconds (default: $NODEBRIDGE_EXIT_TIMEOUT, else 5; 0 = wait forever)."},
+    {"shutdown", (PyCFunction)(void (*)(void))NB_LOCKED(Interp_shutdown), METH_VARARGS | METH_KEYWORDS,
+     "shutdown(timeout=None) -> int | None\n\nLike close(), and return the exit code node.exe would have used\n"
+     "(process.exitCode / process.exit(code)). It never ends the Python process."},
     {"__enter__", (PyCFunction)(void (*)(void))NB_LOCKED(Interp_enter), METH_NOARGS, nullptr},
     {"__exit__", (PyCFunction)(void (*)(void))NB_LOCKED(Interp_exit), METH_VARARGS, nullptr},
     {nullptr, nullptr, 0, nullptr}};
@@ -841,8 +918,10 @@ PyMethodDef Interp_methods[] = {
 PyGetSetDef Interp_getset[] = {
     {"closed", (getter)(void (*)(void))NB_LOCKED(Interp_get_closed), nullptr, "True once closed or stopped", nullptr},
     {"cwd", (getter)(void (*)(void))NB_LOCKED(Interp_get_cwd), nullptr, "base directory for module resolution", nullptr},
-    {"exit_code", (getter)(void (*)(void))NB_LOCKED(Interp_get_exit_code), nullptr, "process.exit() code, if stopped",
-     nullptr},
+    {"exit_code", (getter)(void (*)(void))NB_LOCKED(Interp_get_exit_code), nullptr,
+     "process.exitCode / process.exit() code once closed or stopped, else None", nullptr},
+    {"timed_out", (getter)(void (*)(void))NB_LOCKED(Interp_get_timed_out), nullptr,
+     "True if the exit drain was cut short by the timeout", nullptr},
     {nullptr, nullptr, nullptr, nullptr, nullptr}};
 
 PyType_Slot Interp_slots[] = {
@@ -1183,6 +1262,28 @@ PyObject* mod_run_js(PyObject* module, PyObject* args) {
   return PyObject_CallMethod(st->default_interp, "globals", nullptr);
 }
 
+// Shut down every still-open interpreter, node.exe style. Registered with `atexit`, so it
+// runs while Python is still fully alive (before finalization); also public as
+// nodebridge.shutdown(timeout=None) for an explicit call. Returns None.
+PyObject* mod_shutdown(PyObject*, PyObject* args, PyObject* kwargs) {
+  static const char* kwlist[] = {"timeout", nullptr};
+  PyObject* t = Py_None;
+  if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|O:shutdown", const_cast<char**>(kwlist), &t)) return nullptr;
+  double timeout;
+  if (!ParseTimeout(t, &timeout)) return nullptr;
+  std::vector<InterpObj*> live;
+  {
+    std::lock_guard<std::mutex> side(g_side_mutex);
+    live.assign(g_live_interps.begin(), g_live_interps.end());
+    for (InterpObj* o : live) Py_INCREF(Obj(o));
+  }
+  for (InterpObj* o : live) {
+    InterpRelease(o, timeout, /*release_gil=*/true);
+    Py_DECREF(Obj(o));
+  }
+  Py_RETURN_NONE;
+}
+
 PyObject* mod_node_version(PyObject*, PyObject*) {
   return PyUnicode_FromString(NODE_VERSION);
 }
@@ -1190,6 +1291,9 @@ PyObject* mod_node_version(PyObject*, PyObject*) {
 PyMethodDef module_methods[] = {
     {"run_js", NB_LOCKED(mod_run_js), METH_VARARGS,
      "run_js(code) -> dict: run on a shared default interpreter (legacy API)"},
+    {"shutdown", (PyCFunction)(void (*)(void))NB_LOCKED(mod_shutdown), METH_VARARGS | METH_KEYWORDS,
+     "shutdown(timeout=None): shut down every open NodeInterpreter like node.exe exits\n"
+     "(also done automatically by an atexit hook)"},
     {"node_version", mod_node_version, METH_NOARGS, "Node.js version compiled against"},
     {nullptr, nullptr, 0, nullptr}};
 
@@ -1215,6 +1319,15 @@ int Module_exec(PyObject* m) {
       PyModule_AddStringConstant(m, "NODE_VERSION", NODE_VERSION) < 0) {
     return -1;  // state is released by m_clear/m_free when the half-built module dies
   }
+  // node.exe drains the event loop and emits beforeExit/exit when the process ends; do the
+  // same when Python exits. atexit callbacks run LIFO before finalization, with the GIL.
+  PyObject* hook = PyObject_GetAttrString(m, "shutdown");
+  PyObject* atexit_mod = hook ? PyImport_ImportModule("atexit") : nullptr;
+  PyObject* r = atexit_mod ? PyObject_CallMethod(atexit_mod, "register", "O", hook) : nullptr;
+  Py_XDECREF(hook);
+  Py_XDECREF(atexit_mod);
+  if (!r) return -1;
+  Py_DECREF(r);
   return 0;
 }
 

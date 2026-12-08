@@ -43,6 +43,40 @@ properties of the same name — use `obj["get"](...)` in that case. JS exception
 and unhandled rejections are raised in Python instead of terminating the process, and `process.exit()`
 only stops that one interpreter.
 
+### Shutdown: the same exit sequence as `node.exe`
+
+When Python exits (an `atexit` hook), when an interpreter is closed (`close()`, `with`,
+`shutdown()`, `nodebridge.shutdown()`) or garbage-collected, the embedded Node does what `node.exe`
+does before it exits (`node::SpinEventLoop`):
+
+1. run the event loop until it is empty (pending timers, I/O, un-awaited promises such as a
+   `zeromq` `bind()` all finish first),
+2. emit `process.on('beforeExit')` -- if a handler schedules more work the loop runs again, repeatedly,
+3. emit `process.on('exit')` with `process.exitCode`,
+4. run the environment's cleanup hooks (native addons release their resources) and only then dispose
+   the environment, isolate and loop.
+
+```python
+rc = interp.shutdown()          # same as close(), but returns the exit code node.exe would exit with
+interp.exit_code, interp.timed_out
+interp.close(timeout=2.0)       # per-call drain budget
+nodebridge.shutdown()           # every open interpreter (this also runs automatically at Python exit)
+```
+
+* **Never hangs by default.** The drain is bounded by `NODEBRIDGE_EXIT_TIMEOUT` seconds (default `5`,
+  `0` = wait forever; `timeout=` on `close()`/`shutdown()`/`nodebridge.shutdown()` overrides it). When it
+  expires the environment is stopped (`node::Stop`: JS execution is terminated, the loop is woken), the
+  `'exit'` event is *not* emitted, `timed_out` is `True`, the exit code is `1`, and cleanup/teardown still
+  run -- so a never-ending `setInterval` cannot block Python exit.
+* **Exit codes are reported, not applied.** `process.exitCode` / `process.exit(n)` (from a timer, a
+  `beforeExit` handler, ...) end that interpreter only; the number is returned by `shutdown()` and kept in
+  `interp.exit_code`. It never changes the Python process' own exit status and never kills Python.
+* **Uncaught errors during the drain** behave like `node.exe`: the stack goes to stderr and the exit code
+  is `1` (unless the program installed its own `'uncaughtException'` listener).
+* The GIL is released while the loop spins for `atexit`, `close()`, `shutdown()` and `with`, so other Python
+  threads (and JS -> Python callbacks) keep running; `__del__`/GC-triggered teardown keeps it. All of it
+  runs under the bridge's global lock, so it is safe from several threads and on free-threaded builds.
+
 ### `python -m nodebridge`: use it like the `node` CLI
 
 ```sh
@@ -197,6 +231,51 @@ Without `NODEBRIDGE_BUNDLE_VCRUNTIME=0`, a bundled build fails if no redistribut
 target architecture is the same as for the prebuilt libnode (`NODEBRIDGE_LIBNODE_ARCH`, ...).
 The mangled file names are recorded as `VCRUNTIME_DLLS` in `_node_runtime.py` (names only, no paths).
 
+##### node.dll: forwarder for cmake-js addons (Windows)
+
+Native addons built with **cmake-js** / cmake-ts (e.g. `zeromq`) delay-load their N-API / libuv / V8
+symbols from `node.exe`. Their delay-load hook first calls `GetModuleHandle("node.dll")` /
+`("nw.dll")` and only then falls back to the host executable, which is `python.exe` here and exports
+nothing, so the process dies on the first call. (node-gyp and napi-rs addons try `libnode.dll` first
+and work.) nodebridge therefore ships a tiny **forwarder `node.dll`**: no code, no imports, no CRT,
+every export of `libnode.dll` forwarded to `libnode.<same name>`.
+
+**`nodebridge.pyd` is linked against `node.dll`** (not `libnode.dll`): the loader brings `node.dll` in
+together with the extension and, through the forwarders, the one `libnode.dll` (no second Node.js, no
+run-time `LoadLibrary` call). `dumpbin /dependents nodebridge*.pyd` lists `node.dll`, not `libnode.dll`;
+`LINKS_NODE_DLL` in `_node_runtime.py` records it.
+
+Both files are generated at build time from the `libnode.dll` that is actually bundled / linked (so the
+export set always matches), **before the extension is linked**, by `tools/node_dll.py`: libnode's export
+table -> `node.def` (`name = libnode.name [DATA]`, the layout of Node's own `node.def`) -> `cl /c empty.c`
+-> `lib /DEF:libnode.def` (the import library link.exe needs to accept forwarders) ->
+`link /DLL /NOENTRY /NODEFAULTLIB /MACHINE:<arch> /DEF:node.def /IMPLIB:node_fwd.lib /BREPRO /RELEASE`.
+`node_fwd.lib` (in `build/node-dll/`) is the import library of `node.dll` the extension links instead of
+`libnode.lib`. `node.dll` is validated (machine type, export names, every export is a forwarder to
+`libnode.<name>`, no imports).
+
+* **Bundled builds** (`NODEBRIDGE_BUNDLE_RUNTIME=1`): `nodebridge/node.dll` next to `libnode.dll` (never
+  touched by the VC-runtime mangling: it imports nothing). The build **fails** with the reason if the MSVC
+  tools for the target architecture are missing, unless `NODEBRIDGE_BUNDLE_NODE_DLL=0`.
+* **Link / dev builds** against a Node.js tree (`NODE_SOURCE_DIR` / `NODE_DIR`, or the tree found at build
+  time): written next to that tree's `libnode.dll` (`<tree>\out\Release\node.dll`) only when it is
+  missing or its export set differs from `libnode.dll` (export tables compared), recorded as `NODE_DLL`;
+  in-place builds also link it into `src/nodebridge/` like `libnode.dll`, other link builds register the
+  tree's directory with `os.add_dll_directory()` at import time.
+* **Fallback**: if `node.dll` cannot be generated (no MSVC tools in a link build, or
+  `NODEBRIDGE_BUNDLE_NODE_DLL=0`), the extension links `libnode.lib` as before and, only then, nodebridge
+  preloads a `node.dll` of the linked tree (if one exists and matches) before any JavaScript runs. With
+  `NODEBRIDGE_BUNDLE_NODE_DLL=0` there is no `node.dll`, so cmake-js addons do not load in-process.
+* Standalone `node.exe` does not need it; `check_wheel.py --require-node-dll` verifies wheels (including
+  that the extension imports `node.dll`).
+
+The target-architecture tools are resolved without relying on `PATH` (a `link.exe` on PATH may be
+Git's coreutils one): an already loaded vcvars environment of the same target, else `vswhere` +
+`vcvarsall.bat <x64 | x64_x86 | x64_arm64 | arm64 ...>`, else
+`VC\Tools\MSVC\<ver>\bin\Host<host>\<target>\link.exe`. Overrides: `NODEBRIDGE_VCVARSALL`,
+`NODEBRIDGE_VCVARS_ARCH`, `NODEBRIDGE_NODE_DLL_LINK` (+ `_CL`). Diagnostics:
+`python tools/node_dll.py resolve --arch x64` and `... check --arch x86`.
+
 #### Prebuilt Windows libnode
 
 If `NODE_SOURCE_DIR` / `NODE_LIBRARY` are unset and no local source tree is found, `setup.py` /
@@ -292,4 +371,4 @@ Python or Node versions. A `.clangd` file is checked in, pointing at `compile_co
 | --- | --- |
 | `libnode.yml` | Windows reusable workflow: fetches prebuilt libnode (default tag **v26.14.0**; override via `prebuilt_url` / `prebuilt_repo` / `prebuilt_tag` inputs or the `NODEBRIDGE_LIBNODE_REPO` / `_TAG` repository variables), or builds from source when `use_prebuilt: false`; uploads a trimmed tree as the `libnode-windows` artifact. |
 | `tests.yml` | Tests both sides: `nodebridge` (compile + test suite + pip-install smoke test) on Windows, Linux and macOS (experimental), across Python 3.10–3.15 including free-threaded 3.13t/3.14t/3.15t; `pybridge` (`npm install` + `npm test` + C-extension smoke test) on all three platforms with Python 3.10/3.14/3.15t. |
-| `wheels.yml` | Builds Windows wheels only, one version-specific wheel per CPython (`cp310`–`cp314`, `cp313t`, `cp314t`, and 3.15/3.15t where the runner supports it) for each architecture: win_amd64, win32 (Node v22.23.5) and win_arm64 (CPython >= 3.11). The wheels bundle libnode.dll, the Node SDK (headers, node.lib, npm) and, when the libnode release has it, node.exe. The VC runtime is bundled and mangled at build time, so the delvewheel repair step runs with `--ignore-existing --no-mangle-all` (nothing to vendor; `libnode.dll` unchanged). |
+| `wheels.yml` | Builds Windows wheels only, one version-specific wheel per CPython (`cp310`–`cp314`, `cp313t`, `cp314t`, and 3.15/3.15t where the runner supports it) for each architecture: win_amd64, win32 (Node v22.23.5) and win_arm64 (CPython >= 3.11). The wheels bundle libnode.dll, a generated forwarder node.dll, the Node SDK (headers, node.lib, npm) and, when the libnode release has it, node.exe. The VC runtime is bundled and mangled at build time, so the delvewheel repair step runs with `--ignore-existing --no-mangle-all` (nothing to vendor; `libnode.dll` unchanged). |
