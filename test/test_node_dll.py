@@ -110,6 +110,128 @@ class DefGenerationTest(unittest.TestCase):
         self.assertEqual(text.splitlines(), ["LIBRARY libnode.dll", "EXPORTS", "    a", "    b DATA"])
 
 
+AUTO_EXPORTS = [
+    "??__M?$TimeBase@VThreadTicks@base@v8@@@time_internal@base@v8@@QEBA?A?<auto>@@AEBV0123@@Z",
+    "??__M?$TimeBase@VTime@base@v8@@@time_internal@base@v8@@QEBA?A?<auto>@@AEBV0123@@Z",
+    "??__M?$TimeBase@VTimeTicks@base@v8@@@time_internal@base@v8@@QEBA?A?<auto>@@AEBV0123@@Z",
+    "??__MTimeDelta@base@v8@@QEBA?A?<auto>@@AEBV012@@Z",
+]
+
+
+def _upstream_def(names, data=()) -> str:
+    """node.def as Node's tools/gen_node_def.cc writes it (no LIBRARY line)."""
+    return "EXPORTS\n" + "".join(f"    {n} = libnode.{n}" + (" DATA" if n in data else "") + "\n"
+                                 for n in sorted(names))
+
+
+class AutoExportFilterTest(unittest.TestCase):
+    """v26 libnode exports C++20 operator<=> with deduced return type (`?<auto>`)."""
+
+    def test_auto_names_are_written_unquoted_like_gen_node_def(self):
+        text, skipped = nd.generate_node_def(["uv_run", *AUTO_EXPORTS])
+        self.assertEqual(skipped, [])
+        for n in AUTO_EXPORTS:
+            self.assertIn(f"    {n} = libnode.{n}\n", text)
+        self.assertNotIn('"', text)
+
+    def test_unrepresentable_names_are_skipped_not_fatal(self):
+        self.assertEqual(nd.skipped_exports(["ok", "a b", "a;b", "a=b", 'a"b', ""]),
+                         sorted(["a b", "a;b", "a=b", 'a"b', ""]))
+        self.assertEqual(nd.skipped_exports(AUTO_EXPORTS), [])
+
+    def test_parse_upstream_node_def(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td, "node.def")
+            p.write_text(_upstream_def(["uv_run", "vt", *AUTO_EXPORTS], data={"vt"}), encoding="ascii")
+            entries, problems = nd.parse_node_def(p)
+            self.assertEqual(problems, [])
+            self.assertEqual(set(entries), {"uv_run", "vt", *AUTO_EXPORTS})
+            self.assertTrue(entries["vt"])
+            self.assertFalse(entries["uv_run"])
+            p.write_text("EXPORTS\n    a = other.a\n    garbage line here\n", encoding="ascii")
+            _entries, problems = nd.parse_node_def(p)
+            self.assertEqual(len(problems), 2)
+
+
+@unittest.skipUnless(IS_WIN, "Windows only")
+class SourcePreferenceTest(unittest.TestCase):
+    """shipped node.dll > tree node.def > self-generated."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not _toolchain_ok("x64"):
+            raise unittest.SkipTest("no MSVC toolset for x64")
+        cls.tmp = Path(tempfile.mkdtemp(prefix="nb_ndll_src_"))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _tree(self, name, with_def=False, with_dll=False):
+        d = self.tmp / name / "out" / "Release"
+        d.mkdir(parents=True)
+        lib = make_fake_libnode(d / "libnode.dll", "x64")
+        pe = nd.PEInfo(lib)
+        if with_def:
+            (d / "node.def").write_text(_upstream_def(pe.exports, pe.data_exports), encoding="ascii")
+        if with_dll:
+            nd.build_node_dll(lib, d / "node.dll")
+        return d, lib
+
+    def test_generated_when_nothing_is_shipped(self):
+        d, lib = self._tree("gen")
+        state, info = nd.ensure_node_dll(lib, self.tmp / "gen" / "o" / "node.dll",
+                                         self.tmp / "gen" / "o" / "node_fwd.lib")
+        self.assertEqual((state, info["source"]), ("built", "generated"))
+
+    def test_tree_node_def_is_used(self):
+        d, lib = self._tree("def", with_def=True)
+        state, info = nd.ensure_node_dll(lib, self.tmp / "def" / "o" / "node.dll",
+                                         self.tmp / "def" / "o" / "node_fwd.lib")
+        self.assertEqual((state, info["source"]), ("built", "node.def"))
+        self.assertEqual(nd.node_dll_problems(self.tmp / "def" / "o" / "node.dll", lib), [])
+
+    def test_stale_tree_node_def_is_ignored(self):
+        d, lib = self._tree("stale", with_def=True)
+        (d / "node.def").write_text(_upstream_def(["napi_a"]), encoding="ascii")
+        _state, info = nd.ensure_node_dll(lib, self.tmp / "stale" / "o" / "node.dll")
+        self.assertEqual(info["source"], "generated")
+
+    def test_shipped_node_dll_plus_shipped_node_fwd_lib(self):
+        d, lib = self._tree("ship2", with_def=True, with_dll=True)
+        nd.make_forwarder_import_lib(nd.PEInfo(lib).exports, nd.PEInfo(lib).data_exports, "x64",
+                                     self.tmp / "ship2" / "w", d / "node_fwd.lib")
+        self.assertEqual(nd.import_lib_dll_names(d / "node_fwd.lib"), {"node.dll"})
+        out, imp = self.tmp / "ship2" / "o" / "node.dll", self.tmp / "ship2" / "o" / "node_fwd.lib"
+        _state, info = nd.ensure_node_dll(lib, out, imp)
+        self.assertEqual(info["source"], "shipped-node.dll+node_fwd.lib")
+        self.assertEqual(imp.read_bytes(), (d / "node_fwd.lib").read_bytes())
+
+    def test_exe_targeted_node_lib_is_never_used(self):
+        d, lib = self._tree("exe", with_dll=True)
+        # pretend: an import library whose member names node.exe
+        (d / "node_fwd.lib").write_bytes(b"!<arch>\n" + b"\x00node.exe\x00")
+        self.assertIsNone(nd.shipped_node_fwd_lib(lib))
+        _state, info = nd.ensure_node_dll(lib, self.tmp / "exe" / "o" / "node.dll",
+                                          self.tmp / "exe" / "o" / "node_fwd.lib")
+        self.assertEqual(info["source"], "shipped-node.dll")
+        self.assertEqual(nd.import_lib_dll_names(self.tmp / "exe" / "o" / "node_fwd.lib"), {"node.dll"})
+
+
+    def test_shipped_node_dll_wins_and_import_lib_targets_node_dll(self):
+        d, lib = self._tree("ship", with_def=True, with_dll=True)
+        out = self.tmp / "ship" / "o" / "node.dll"
+        imp = self.tmp / "ship" / "o" / "node_fwd.lib"
+        state, info = nd.ensure_node_dll(lib, out, imp)
+        self.assertEqual((state, info["source"]), ("built", "shipped-node.dll"))
+        self.assertEqual(out.read_bytes(), (d / "node.dll").read_bytes())
+        self.assertTrue(imp.is_file())
+        self.assertEqual(nd.ensure_node_dll(lib, out, imp)[0], "current")
+        # link mode: the tree's own node.dll is the output
+        state, info = nd.ensure_node_dll(lib, d / "node.dll", imp)
+        self.assertEqual((state, info["source"]), ("current", "shipped-node.dll"))
+
+
 class ToolchainResolutionTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="nb_ndll_"))

@@ -12,7 +12,7 @@ The flags are not hand-copied: they come from the same code that does the real b
 
   nodebridge side (Python extension embedding Node):  src/nodebridge.cc, src/nodewrapper.cc,
       include/nodewrapper.h        <- setup.py: find_node.py (Node/V8/libuv include dirs and
-      V8 defines), the Python include dir, Py_LIMITED_API, BUILDING_NODE_EXTENSION, generated
+      V8 defines), the Python include dir (full CPython API, no Py_LIMITED_API), BUILDING_NODE_EXTENSION, generated
       build/gen/nodebridge_js.h (created here via tools/embed_js.py when missing).
   pybridge side (Node addon embedding Python):         src/pybridge.cc, src/pywrapper.cc,
       include/pywrapper.h          <- binding.gyp: Python include dir (get_python_config.py),

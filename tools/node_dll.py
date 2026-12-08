@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -136,10 +137,23 @@ class PEInfo:
         return MACHINE_ARCH.get(self.machine)
 
 
-# A name is written unquoted in node.def. The MSVC linker accepts C and C++ decorated names there
-# (? @ $ _ letters digits, e.g. ??$MakeCheckOpString@HH@base@v8@@YAPEAV...); anything else is
-# reported instead of being guessed at.
-_DEF_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_?@$")
+# A name is written unquoted in node.def, exactly as Node's own tools/gen_node_def.cc does (it
+# writes every named export as-is; only ordinal-only exports and names with a zero RVA are
+# skipped there, and those are not in PEInfo.exports). The MSVC linker accepts C and C++ decorated
+# names there (? @ $ _ letters digits, and `<` `>`: v26 exports C++20 operator<=> with deduced
+# return type, `??__M...QEBA?A?<auto>@@...`). Quoting is NOT an option: link.exe / lib.exe take the
+# quote characters as part of the name. Whitespace, `;` (comment), `=` and quotes cannot be written
+# unquoted, so such names (none are known in libnode) are skipped with a warning.
+_DEF_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_?@$<>")
+
+
+def def_representable(name: str) -> bool:
+    return bool(name) and all(c in _DEF_SAFE for c in name)
+
+
+def skipped_exports(names) -> list[str]:
+    """Named exports that cannot be written to a .def file (sorted)."""
+    return sorted(n for n in names if not def_representable(n))
 
 
 def generate_node_def(names, data_names=(), target_module: str = "libnode") -> tuple[str, list[str]]:
@@ -151,7 +165,7 @@ def generate_node_def(names, data_names=(), target_module: str = "libnode") -> t
     lines = ["LIBRARY node", "EXPORTS"]
     skipped = []
     for nm in sorted(names):
-        if not nm or not all(c in _DEF_SAFE for c in nm):
+        if not def_representable(nm):
             skipped.append(nm)
             continue
         lines.append(f"    {nm} = {target_module}.{nm}" + (" DATA" if nm in data else ""))
@@ -162,8 +176,54 @@ def generate_import_def(names, data_names=()) -> str:
     """libnode.def for `lib /DEF`: the import library link.exe needs to accept the forwarders."""
     data = set(data_names)
     lines = ["LIBRARY libnode.dll", "EXPORTS"]
-    lines += [f"    {nm}" + (" DATA" if nm in data else "") for nm in sorted(names)]
+    lines += [f"    {nm}" + (" DATA" if nm in data else "") for nm in sorted(names) if def_representable(nm)]
     return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Node's own node.def (tools/gen_node_def.cc output, <tree>/out/Release/node.def)
+# ---------------------------------------------------------------------------
+_DEF_LINE = re.compile(r"^(\S+)\s*=\s*([^\s.]+)\.(\S+?)(\s+DATA)?\s*$")
+
+
+def parse_node_def(path: str | Path) -> tuple[dict[str, bool], list[str]]:
+    """Read a node.def written by gen_node_def. Returns ({name: is_data}, problems).
+
+    Expected lines: `name = libnode.name [DATA]`; anything else is reported."""
+    entries: dict[str, bool] = {}
+    problems: list[str] = []
+    raw = Path(path).read_bytes()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return {}, ["not an ASCII/UTF-8 text file"]
+    for no, line in enumerate(text.splitlines(), 1):
+        s = line.strip()
+        if not s or s.startswith(";") or s.upper() == "EXPORTS" or s.upper().startswith("LIBRARY"):
+            continue
+        m = _DEF_LINE.match(s)
+        if not m:
+            problems.append(f"line {no}: cannot parse {s[:80]!r}")
+            continue
+        name, module, target, data = m.groups()
+        if module.lower() != "libnode" or target != name:
+            problems.append(f"line {no}: {name} does not forward to libnode.<same name>")
+            continue
+        entries[name] = bool(data)
+    return entries, problems
+
+
+def node_def_problems(node_def: str | Path, libnode_dll: str | Path) -> list[str]:
+    """Why the tree's node.def does not describe libnode_dll's exports (empty: it does)."""
+    entries, problems = parse_node_def(node_def)
+    ln = PEInfo(libnode_dll)
+    want = set(ln.exports)
+    got = set(entries)
+    if want != got:
+        miss, extra = sorted(want - got), sorted(got - want)
+        problems.append(f"export names differ from libnode.dll: {len(miss)} missing {miss[:3]}, "
+                        f"{len(extra)} extra {extra[:3]}")
+    return problems
 
 
 def node_dll_problems(node_dll: str | Path, libnode_dll: str | Path, arch: str | None = None) -> list[str]:
@@ -180,7 +240,8 @@ def node_dll_problems(node_dll: str | Path, libnode_dll: str | Path, arch: str |
         problems.append("has an import directory (it must import nothing)")
     if nd.entry_rva:
         problems.append(f"has an entry point 0x{nd.entry_rva:x}")
-    want, got = set(ln.exports), set(nd.exports)
+    # exports that cannot be written to a .def are expected to be absent from the forwarder
+    want, got = set(ln.exports) - set(skipped_exports(ln.exports)), set(nd.exports)
     if want != got:
         miss, extra = sorted(want - got), sorted(got - want)
         problems.append(f"export names differ from libnode.dll: {len(miss)} missing {miss[:3]}, "
@@ -394,14 +455,19 @@ def _run_build_script(tc: dict, arch: str, work: Path, def_text: str, import_def
     return log
 
 
-def link_node_dll(names, data_names, arch: str, work: Path, out_dll: Path, out_implib: Path | None = None) -> dict:
+def link_node_dll(names, data_names, arch: str, work: Path, out_dll: Path, out_implib: Path | None = None,
+                  node_def_text: str | None = None) -> dict:
     """Link a forwarder node.dll for `arch` exporting `names` -> out_dll (and its import library
-    node_fwd.lib -> out_implib when given)."""
+    node_fwd.lib -> out_implib when given). `node_def_text`: use this node.def (Node's own) instead
+    of generating one."""
     if os.name != "nt":
         raise NodeDllError("node.dll can only be built on Windows (MSVC cl / link)")
     text, skipped = generate_node_def(names, data_names)
+    if node_def_text is not None:
+        text = node_def_text
     if skipped:
-        raise NodeDllError(f"{len(skipped)} libnode.dll exports cannot be written to node.def: {skipped[:5]}")
+        print(f"[nodebridge] warning: {len(skipped)} libnode.dll export(s) cannot be written to a .def "
+              f"file and are not forwarded by node.dll: {skipped}")
     work.mkdir(parents=True, exist_ok=True)
     tc = resolve_toolchain(arch)
     where = tc.get("vcvarsall") or tc.get("link")
@@ -420,7 +486,7 @@ def link_node_dll(names, data_names, arch: str, work: Path, out_dll: Path, out_i
 
 
 def build_node_dll(libnode_dll: str | Path, out_dll: str | Path, work: Path | None = None,
-                   implib: str | Path | None = None) -> dict:
+                   implib: str | Path | None = None, node_def: str | Path | None = None) -> dict:
     """Generate node.dll (and, with `implib`, its import library) for libnode_dll (machine type,
     export set) and validate it."""
     libnode_dll, out_dll = Path(libnode_dll), Path(out_dll)
@@ -435,7 +501,8 @@ def build_node_dll(libnode_dll: str | Path, out_dll: str | Path, work: Path | No
         tmp = tempfile.TemporaryDirectory(prefix="nodebridge-node-dll-")
         work = Path(tmp.name)
     try:
-        info = link_node_dll(ln.exports, ln.data_exports, ln.arch, work, out_dll, implib)
+        text = Path(node_def).read_text(encoding="utf-8-sig") if node_def else None
+        info = link_node_dll(ln.exports, ln.data_exports, ln.arch, work, out_dll, implib, node_def_text=text)
     finally:
         if tmp is not None:
             tmp.cleanup()
@@ -452,39 +519,164 @@ def build_node_dll(libnode_dll: str | Path, out_dll: str | Path, work: Path | No
     return info
 
 
+def _tool_lines(tc: dict) -> tuple[list[str], str, str, str]:
+    lines = ["@echo off"]
+    if tc["kind"] == "vcvarsall":
+        lines += [f'call "{tc["vcvarsall"]}" {tc["arg"]} >nul', "if errorlevel 1 exit /b 101"]
+        return lines, "cl", "link", "lib"
+    return lines, f'"{tc["cl"]}"', f'"{tc["link"]}"', f'"{tc["lib"]}"'
+
+
+def _run_cmd_script(work: Path, tc: dict, lines: list[str], name: str) -> tuple[int, str]:
+    script = work / name
+    script.write_text("\r\n".join(lines) + "\r\n", encoding="ascii")
+    env = clean_vc_env() if tc["kind"] == "vcvarsall" else None
+    r = subprocess.run(["cmd", "/d", "/c", str(script)], cwd=work, env=env, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+    return r.returncode, r.stdout or ""
+
+
+def make_forwarder_import_lib(names, data_names, arch: str, work: Path, out_lib: Path) -> None:
+    """node_fwd.lib (import library of the forwarder node.dll) with `lib /DEF` only: no compile, no
+    link. The .def says LIBRARY node.dll, so the import members name node.dll."""
+    if os.name != "nt":
+        raise NodeDllError("node_fwd.lib can only be built on Windows (MSVC lib)")
+    work.mkdir(parents=True, exist_ok=True)
+    data = set(data_names)
+    lines = ["LIBRARY node.dll", "EXPORTS"]
+    lines += [f"    {n}" + (" DATA" if n in data else "") for n in sorted(names) if def_representable(n)]
+    (work / "node_fwd.def").write_text("\n".join(lines) + "\n", encoding="ascii")
+    tc = resolve_toolchain(arch)
+    pre, _cl, _link, lib = _tool_lines(tc)
+    (work / "node_fwd.lib").unlink(missing_ok=True)
+    rc, log = _run_cmd_script(work, tc, pre + [
+        f"{lib} /nologo /DEF:node_fwd.def /MACHINE:{LINK_MACHINE[arch]} /OUT:node_fwd.lib",
+        "if errorlevel 1 exit /b 104"], "make_node_fwd_lib.cmd")
+    if rc != 0 or not (work / "node_fwd.lib").is_file():
+        raise NodeDllError(f"lib /DEF failed to write node_fwd.lib (toolchain {tc}):\n"
+                           + "\n".join(log.splitlines()[:25]))
+    out_lib.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(work / "node_fwd.lib", out_lib)
+
+
+def shipped_node_dll(libnode_dll: str | Path) -> Path | None:
+    """node.dll beside libnode.dll (custom tree / prebuilt root), if it is a valid forwarder."""
+    cand = Path(libnode_dll).resolve().parent / NODE_DLL_NAME
+    return cand if cand.is_file() and node_dll_is_current(cand, libnode_dll) else None
+
+
+def import_lib_dll_names(path: str | Path) -> set[str]:
+    """DLL names recorded in the import members of a COFF import library (ASCII scan, lowercase)."""
+    data = Path(path).read_bytes()
+    return {m.decode("ascii").lower() for m in re.findall(rb"\x00([A-Za-z0-9_\-]+\.(?:dll|exe))\x00", data)}
+
+
+def shipped_node_fwd_lib(libnode_dll: str | Path) -> Path | None:
+    """node_fwd.lib beside libnode.dll, if its import members target node.dll (the build's own
+    node.lib targets node.exe and is never used)."""
+    cand = Path(libnode_dll).resolve().parent / "node_fwd.lib"
+    try:
+        if cand.is_file() and import_lib_dll_names(cand) == {"node.dll"}:
+            return cand
+    except OSError:
+        pass
+    return None
+
+
+def tree_node_def(libnode_dll: str | Path) -> Path | None:
+    """Node's own node.def (gen_node_def output) beside libnode.dll, if it matches libnode's exports."""
+    cand = Path(libnode_dll).resolve().parent / "node.def"
+    try:
+        if cand.is_file() and not node_def_problems(cand, libnode_dll):
+            return cand
+    except (OSError, ValueError, struct.error):
+        pass
+    return None
+
+
+def _copy_atomic(src: Path, dst: Path) -> None:
+    if src.resolve() == dst.resolve():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    t = dst.with_name(dst.name + ".tmp")
+    shutil.copy2(src, t)
+    os.replace(t, dst)
+
+
 def ensure_node_dll(libnode_dll: str | Path, node_dll: str | Path, implib: str | Path | None = None,
                     work: Path | None = None) -> tuple[str, dict]:
-    """Make node_dll a valid forwarder for libnode_dll. Returns ('current'|'built', info).
+    """Make node_dll a valid forwarder for libnode_dll. Returns (state, info).
 
-    Without `implib` an existing node.dll that already forwards exactly libnode_dll's export set
-    (compared by parsing both export tables) is kept and nothing is linked; a missing or stale one
-    is rebuilt. With `implib` (the import library the extension is linked against) the forwarder
-    is always linked in a scratch directory to produce node_fwd.lib; node_dll itself is only
-    replaced when it is missing or stale."""
-    node_dll = Path(node_dll)
+    Sources, in order of preference (info["source"]):
+      "shipped-node.dll"  a valid forwarder node.dll beside libnode.dll (custom tree / prebuilt
+                          release) is used as is: copied to node_dll (bundled) or used in place
+                          (link mode); node_fwd.lib comes from `lib /DEF`;
+      "node.def"          Node's own node.def (gen_node_def output) beside libnode.dll, when it
+                          matches libnode's exports: node.dll is linked from it;
+      "generated"         node.def generated here from libnode's export table (same rules as
+                          gen_node_def.cc).
+    state is "current" when node_dll already was a valid forwarder (nothing replaced), else
+    "built". With `implib` the import library node_fwd.lib is always produced."""
+    libnode_dll, node_dll = Path(libnode_dll), Path(node_dll)
+    implib = Path(implib) if implib else None
+    ln = PEInfo(libnode_dll)
     current = node_dll_is_current(node_dll, libnode_dll)
+    shipped = shipped_node_dll(libnode_dll)
+
+    if shipped is not None:
+        shipped_lib = shipped_node_fwd_lib(libnode_dll)
+        source = "shipped-node.dll+node_fwd.lib" if shipped_lib else "shipped-node.dll"
+        if implib is not None and shipped_lib is not None:
+            _copy_atomic(shipped_lib, implib)
+        elif implib is not None:
+            tmp = tempfile.TemporaryDirectory(prefix="nodebridge-node-dll-") if work is None else None
+            scratch = Path(tmp.name) if tmp else Path(work)
+            try:
+                make_forwarder_import_lib(ln.exports, ln.data_exports, ln.arch, scratch, implib)
+            finally:
+                if tmp is not None:
+                    tmp.cleanup()
+        if not (current and node_dll.resolve() == shipped):
+            # an existing valid node_dll that is not the shipped one is replaced by the shipped one
+            if not current or _sha256(node_dll) != _sha256(shipped):
+                _copy_atomic(shipped, node_dll)
+                current = False
+        info = {"source": source, "exports": len(ln.exports), "size": node_dll.stat().st_size,
+                "shipped": str(shipped)}
+        if implib is not None:
+            info["implib"] = str(implib)
+        return ("current" if current else "built"), info
+
+    node_def = tree_node_def(libnode_dll)
+    source = "node.def" if node_def is not None else "generated"
+
+    def build(out: Path, w: Path | None, imp: Path | None) -> dict:
+        info = build_node_dll(libnode_dll, out, w, imp, node_def=node_def)
+        info["source"] = source
+        return info
+
     if implib is None:
         if current:
-            ln = PEInfo(libnode_dll)
-            return "current", {"exports": len(ln.exports), "size": node_dll.stat().st_size}
-        return "built", build_node_dll(libnode_dll, node_dll)
-    implib = Path(implib)
+            return "current", {"source": "existing", "exports": len(ln.exports), "size": node_dll.stat().st_size}
+        return "built", build(node_dll, None, None)
     tmp = tempfile.TemporaryDirectory(prefix="nodebridge-node-dll-") if work is None else None
     scratch = Path(tmp.name) if tmp else Path(work)
     try:
         fresh = scratch / "out" / "node.dll"
-        info = build_node_dll(libnode_dll, fresh, scratch / "link", implib)
+        info = build(fresh, scratch / "link", implib)
         if current:
             info["size"] = node_dll.stat().st_size
             return "current", info
-        node_dll.parent.mkdir(parents=True, exist_ok=True)
-        t = node_dll.with_name(node_dll.name + ".tmp")
-        shutil.copy2(fresh, t)
-        os.replace(t, node_dll)
+        _copy_atomic(fresh, node_dll)
         return "built", info
     finally:
         if tmp is not None:
             tmp.cleanup()
+
+
+def _sha256(p: Path) -> str:
+    import hashlib
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
 
 # ---------------------------------------------------------------------------

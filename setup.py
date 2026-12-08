@@ -441,6 +441,7 @@ class NodeBuildExt(build_ext):
           link/dev  <tree>/out/Release/node.dll beside the linked libnode.dll, regenerated only when
                     missing or its export set no longer matches libnode.dll; failures only warn."""
         self._node_dll_file = None
+        self._node_dll_source = None
         files = self._runtime_files(node)
         if node.kind != "shared" or not files:
             return None
@@ -461,18 +462,20 @@ class NodeBuildExt(build_ext):
             if bundled:
                 raise SystemExit(
                     f"[nodebridge] error: cannot build the forwarder node.dll for {libnode_src}:\n{e}\n"
-                    f"Run on Windows with the MSVC build tools for the target architecture, or set "
-                    f"{node_dll.DISABLE_ENV}=0 to build a wheel without node.dll.")
+                    f"node.dll is produced with the MSVC tools (cl/link/lib) of the target architecture "
+                    f"on Windows; if the message above is not about a missing toolset, it names the real "
+                    f"cause. Set {node_dll.DISABLE_ENV}=0 to build a wheel without node.dll.")
             print(f"[nodebridge] warning: no node.dll for {libnode_src.parent} ({e}); continuing without "
                   "it: the extension links libnode.lib and cmake-js addons such as zeromq will not load "
-                  f"in-process. Install the MSVC build tools or set {node_dll.DISABLE_ENV}=0 to silence this.")
+                  f"in-process. Set {node_dll.DISABLE_ENV}=0 to silence this.")
             if node_dll.node_dll_is_current(target, libnode_src):
                 # the tree already has a matching node.dll: keep it for the run-time preload fallback
                 print(f"[nodebridge] note: {target} matches libnode.dll; it is preloaded at run time")
                 self._node_dll_file = target
             return None
-        print(f"[nodebridge] node.dll ({state}): {target} ({info['exports']} forwarded exports); "
-              f"the extension links {implib}")
+        self._node_dll_source = info.get("source")
+        print(f"[nodebridge] node.dll ({state}, source: {self._node_dll_source}): {target} "
+              f"({info['exports']} forwarded exports); the extension links {implib}")
         self._node_dll_file = target
         return str(implib)
 
@@ -635,6 +638,9 @@ class NodeBuildExt(build_ext):
                 f"VCRUNTIME_DLLS = {vcruntime_dlls!r}\n"
                 "# forwarder node.dll (see tools/node_dll.py): shipped as nodebridge/node.dll (bundled)\n"
                 f"HAS_NODE_DLL = {bool(bundled and has_node_dll)!r}\n"
+                "# where node.dll came from: shipped-node.dll+node_fwd.lib / shipped-node.dll (beside libnode.dll in the tree / prebuilt\n"
+                "# release), node.def (Node's own gen_node_def output), generated (from libnode's exports)\n"
+                f"NODE_DLL_SOURCE = {getattr(self, '_node_dll_source', None)!r}\n"
                 "# link/dev mode: node.dll generated beside the linked tree's libnode.dll\n"
                 f"NODE_DLL = {recorded_node_dll!r}\n"
                 "# True: the extension imports node.dll (linked against its import library), so it is\n"
