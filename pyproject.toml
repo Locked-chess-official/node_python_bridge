@@ -6,3 +6,22 @@ build-backend = "setuptools.build_meta"
 # package_dir={"": "src"}, py_modules=[]). find_node.py and
 # get_python_config.py at the repo root are build-time helpers shipped only
 # in the sdist; they must not be installed as top-level modules.
+
+# Lint: `ruff check .` (CI job "lint" in .github/workflows/tests.yml). Only real-error rules
+# (pycodestyle E4/E7/E9 + pyflakes F); no formatter is enforced (the code base is not ruff-formatted).
+[tool.ruff]
+target-version = "py310"
+extend-exclude = [
+    "third_party",          # vendored acorn (JS)
+    "tools/bench",          # ad-hoc benchmarks, not shipped
+    "build",
+    "dist",
+    ".cache",
+]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+# the tests put src/ and tools/ on sys.path first, then import (E402 is the point)
+"test/*" = ["E402"]

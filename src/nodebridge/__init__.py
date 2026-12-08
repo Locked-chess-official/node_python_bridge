@@ -295,6 +295,32 @@ def _bundled_node_dir() -> Path | None:
     return sdk if _is_node_sdk(sdk) else None
 
 
+def _same_path(a, b) -> bool:
+    try:
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+    except (OSError, ValueError):
+        return False
+
+
+def _built_tree_sdk(tree: Path) -> Path | None:
+    """nodebridge/node/ when setup.py generated it from this very source tree (SDK_SOURCE == 'tree',
+    same headers via tools/install.py, Release/node.lib = copy of the tree's libnode.lib) and it still
+    matches the tree; None otherwise (then the cache SDK of tree_sdk_dir() is used)."""
+    rt = _rt
+    if rt is None or getattr(rt, "SDK_SOURCE", None) != "tree":
+        return None
+    if not getattr(rt, "SDK_TREE", None) or not _same_path(rt.SDK_TREE, tree):
+        return None
+    sdk = _bundled_node_dir()
+    if sdk is None:
+        return None
+    try:
+        from . import sdk as _sdkmod
+        return None if _sdkmod.stale_problems(sdk) else sdk
+    except Exception:  # noqa: BLE001 -- never let a check break node_dir()
+        return None
+
+
 # ---------------------------------------------------------------------------
 # SDK for a custom Node.js source tree
 #
@@ -415,8 +441,9 @@ def node_dir() -> str | None:
          Node.js source tree (src/node.h), which is turned into a generated SDK like 2.
       2. the custom Node.js source tree that node_exe() comes from ($NODE_SOURCE_DIR /
          $NODE_DIR, the tree of $NODEBRIDGE_NODE_EXE, or the custom tree linked at build time):
-         a generated SDK for that tree in the cache (%LOCALAPPDATA% / $XDG_CACHE_HOME,
-         override $NODEBRIDGE_SDK_CACHE)
+         the SDK in this package when setup.py generated it from that tree and it is not stale
+         (nodebridge/node/, same layout as the wheel SDK), else a generated SDK for that tree in
+         the cache (%LOCALAPPDATA% / $XDG_CACHE_HOME, override $NODEBRIDGE_SDK_CACHE)
       3. the SDK bundled in this package (nodebridge/node/)
     Linux/macOS builds against the system libnode never use 2. A node on PATH is never used.
     None if there is no SDK.
@@ -426,7 +453,7 @@ def node_dir() -> str | None:
         from .__main__ import node_exe_source
         _, tree = node_exe_source()
         if tree is not None:
-            d = tree_sdk_dir(tree)
+            d = _built_tree_sdk(tree) or tree_sdk_dir(tree)
     if d is None:
         d = _bundled_node_dir()
     return str(d) if d else None

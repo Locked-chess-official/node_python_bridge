@@ -5,7 +5,6 @@
 Build first:  python compile.py   (in-place). If nodebridge is already importable
 (an installed wheel, PYTHONPATH, ...), that copy is used instead of src/.
 """
-import os
 import sys
 import unittest
 from pathlib import Path

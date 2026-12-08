@@ -212,6 +212,7 @@ class ShutdownTests(unittest.TestCase):
         self.assertClean(p)
         self.assertEqual(lines, ["legacy"], lines)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only: native-addon (cmake-js / node.dll) teardown regression, 0xC0000409")
     @unittest.skipUnless(zmq_dir(), "needs NODEBRIDGE_TEST_ADDON_DIR with node_modules/zeromq")
     def test_zeromq_unawaited_bind_then_exit(self):
         for i in range(5):

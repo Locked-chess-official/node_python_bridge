@@ -4,15 +4,49 @@
 #
 # libnode: Windows = built/fetched by libnode.yml; Linux = Debian's libnode-dev (container);
 # macOS = Homebrew's `node` (ships libnode.dylib). Only Windows needs a custom Node build.
+#
+# Every job runs the FULL suite (`python -m unittest discover -s test -v`), first against the in-place
+# build and then against the pip-installed package; Windows-only compatibility tests (node.dll
+# forwarder / MSVC / VC runtime bundling / npm lifecycle / zeromq addon) skip themselves elsewhere with
+# a reason. Windows wheels of all architectures (x64/x86/arm64) are built and tested in wheels.yml.
+# Network/npm: tests that need npm or an addon skip when it is absent (the Debian container has no npm);
+# the Windows job installs zeromq (npm) so the addon exit test really runs there.
 name: tests
 
 on:
   push:
-    branches: [master]
+    branches: ["**"]            # every branch push (was: master only)
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+# One run per branch / PR: a new push cancels the still-running older run, except on master (every
+# commit is tested). A same-repo PR shares its group with pushes to its branch, so the push +
+# pull_request pair of one commit does not run twice.
+concurrency:
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && format('fork-pr-{0}', github.event.pull_request.number)) || github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref_name != 'master' }}
+
 jobs:
+  lint:
+    name: lint (ruff, actionlint)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: "ruff check (config in pyproject.toml [tool.ruff]; errors only, no formatter enforced)"
+        run: |
+          python -m pip install "ruff==0.17.6"
+          ruff check --output-format=github .
+      - name: actionlint (workflow syntax, expressions, embedded shell)
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+      # C/C++ (src/*.cc, include/): no .clang-format in the repo -> no format check.
+      # JS (src/js/bootstrap.js): no eslint config in the repo -> no JS lint.
+
   libnode:
     uses: ./.github/workflows/libnode.yml
     with:
@@ -47,8 +81,19 @@ jobs:
         run: |
           python -m pip install --upgrade pip setuptools wheel
           python compile.py
-      - run: python test/test_interpreter.py -v
-      - run: python test/test_main.py -v
+      - name: "Test dependencies (setuptools for test_node_dll which loads setup.py, delvewheel for test_vcruntime_bundle)"
+        run: python -m pip install setuptools delvewheel
+      - name: "Install zeromq (prebuilt native addon for test_shutdown, un-awaited bind() exit test)"
+        shell: bash
+        run: |
+          set -eux
+          npm install --prefix "$RUNNER_TEMP/addon" zeromq
+          test -d "$RUNNER_TEMP/addon/node_modules/zeromq"
+          echo "NODEBRIDGE_TEST_ADDON_DIR=$RUNNER_TEMP/addon" >> "$GITHUB_ENV"
+      - name: Full test suite (in-place build)
+        env:
+          NODEBRIDGE_TEST_LIBNODE: ${{ runner.temp }}/libnode/out/Release/libnode.dll
+        run: python -m unittest discover -s test -v
       - run: python python_test.py
       - name: pip install . + smoke test outside the checkout
         shell: bash
@@ -58,6 +103,14 @@ jobs:
           set -eux
           python -m pip install .
           cd "$RUNNER_TEMP" && python "$GITHUB_WORKSPACE/.github/scripts/smoke.py"
+      - name: Full test suite against the installed package
+        shell: bash
+        env:
+          NODEBRIDGE_TEST_LIBNODE: ${{ runner.temp }}/libnode/out/Release/libnode.dll
+        run: |
+          set -eux
+          python -c "import nodebridge, sys; print(nodebridge.__file__); sys.exit(0 if 'site-packages' in nodebridge.__file__ else 'would not test the installed package')"
+          python -m unittest discover -s test -v
 
   nodebridge-linux:
     name: nodebridge (linux, debian libnode, py${{ matrix.python }})
@@ -84,8 +137,8 @@ jobs:
           uv pip install -p /tmp/venv/bin/python pip setuptools wheel
           /tmp/venv/bin/python find_node.py
           /tmp/venv/bin/python compile.py
-      - run: /tmp/venv/bin/python test/test_interpreter.py -v
-      - run: /tmp/venv/bin/python test/test_main.py -v
+      - name: "Full test suite (in-place build; Windows-only tests skip themselves; npm tests skip, no npm in this container)"
+        run: /tmp/venv/bin/python -m unittest discover -s test -v
       - run: /tmp/venv/bin/python python_test.py
       - name: pip install . + smoke test outside the checkout
         run: |
@@ -93,6 +146,11 @@ jobs:
           export PATH="$HOME/.local/bin:$PATH"
           uv pip install -p /tmp/venv/bin/python .
           cd /tmp && /tmp/venv/bin/python "$GITHUB_WORKSPACE/.github/scripts/smoke.py"
+      - name: Full test suite against the installed package
+        run: |
+          set -eux
+          /tmp/venv/bin/python -c "import nodebridge, sys; print(nodebridge.__file__); sys.exit(0 if 'site-packages' in nodebridge.__file__ else 'would not test the installed package')"
+          /tmp/venv/bin/python -m unittest discover -s test -v
   nodebridge-macos:
     name: nodebridge (macos, homebrew libnode, py${{ matrix.python }})
     runs-on: macos-15
@@ -109,20 +167,25 @@ jobs:
       - name: Install Homebrew node (ships libnode.dylib + headers)
         run: |
           brew install node
-          ls "$(brew --prefix node)/lib" | grep -i libnode
+          find "$(brew --prefix node)/lib" -maxdepth 1 -iname "*libnode*" | tee /dev/stderr | grep -q .
       - name: Build in place against the Homebrew libnode
         run: |
           python -m pip install --upgrade pip setuptools wheel
           python find_node.py
           python compile.py
-      - run: python test/test_interpreter.py -v
-      - run: python test/test_main.py -v
+      - name: Full test suite (in-place build; Windows-only tests skip themselves)
+        run: python -m unittest discover -s test -v
       - run: python python_test.py
       - name: pip install . + smoke test outside the checkout
         run: |
           set -eux
           python -m pip install .
           cd "$RUNNER_TEMP" && python "$GITHUB_WORKSPACE/.github/scripts/smoke.py"
+      - name: Full test suite against the installed package
+        run: |
+          set -eux
+          python -c "import nodebridge, sys; print(nodebridge.__file__); sys.exit(0 if 'site-packages' in nodebridge.__file__ else 'would not test the installed package')"
+          python -m unittest discover -s test -v
 
   pybridge:
     name: pybridge (${{ matrix.os }}, py${{ matrix.python }})
@@ -159,6 +222,7 @@ jobs:
         shell: bash
         run: |
           # The embedded interpreter runs inside node: tell it where the Python it was linked against lives.
-          export PYTHONHOME="$(python -c 'import sys; print(sys.base_prefix)')"
+          PYTHONHOME="$(python -c 'import sys; print(sys.base_prefix)')"
+          export PYTHONHOME
           npm test
           node .github/scripts/pybridge_smoke.js

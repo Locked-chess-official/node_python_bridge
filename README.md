@@ -202,7 +202,8 @@ set NODEBRIDGE_BUNDLE_RUNTIME=1
 python -m build                      :: wheel that ships libnode.dll (+ nodebridge/node: headers, node.lib, npm)
 ```
 
-Set `NODEBRIDGE_BUNDLE_NODE_SDK=0` to bundle libnode.dll without the `nodebridge/node/` SDK.
+Set `NODEBRIDGE_BUNDLE_NODE_SDK=0` to bundle libnode.dll without the `nodebridge/node/` SDK (in link mode
+it skips the SDK generated from the source tree, see the section on native addons below).
 
 ##### VC runtime (Windows bundled builds)
 
@@ -236,8 +237,9 @@ The mangled file names are recorded as `VCRUNTIME_DLLS` in `_node_runtime.py` (n
 Native addons built with **cmake-js** / cmake-ts (e.g. `zeromq`) delay-load their N-API / libuv / V8
 symbols from `node.exe`. Their delay-load hook first calls `GetModuleHandle("node.dll")` /
 `("nw.dll")` and only then falls back to the host executable, which is `python.exe` here and exports
-nothing, so the process dies on the first call. (node-gyp and napi-rs addons try `libnode.dll` first
-and work.) nodebridge therefore ships a tiny **forwarder `node.dll`**: no code, no imports, no CRT,
+nothing, so the process dies on the first call. (Which addons work under `python.exe`, and how to fix
+the ones that do not, is described in the next section.) nodebridge therefore ships a tiny **forwarder
+`node.dll`**: no code, no imports, no CRT,
 every export of `libnode.dll` forwarded to `libnode.<same name>`.
 
 **`nodebridge.pyd` is linked against `node.dll`** (not `libnode.dll`): the loader brings `node.dll` in
@@ -275,6 +277,156 @@ Git's coreutils one): an already loaded vcvars environment of the same target, e
 `VC\Tools\MSVC\<ver>\bin\Host<host>\<target>\link.exe`. Overrides: `NODEBRIDGE_VCVARSALL`,
 `NODEBRIDGE_VCVARS_ARCH`, `NODEBRIDGE_NODE_DLL_LINK` (+ `_CL`). Diagnostics:
 `python tools/node_dll.py resolve --arch x64` and `... check --arch x86`.
+
+##### Native addons under `python.exe`: Node symbols and delay-load hooks (Windows)
+
+A native Node addon does not contain Node.js. On Windows the linker records the DLL *name* that its
+Node symbols (N-API, libuv, V8) are imported from, and a **delay-load hook** can redirect that name at
+run time to a module that is already loaded. When the host is `python.exe` instead of `node.exe`,
+whether an addon works depends on two things: the name in its import table, and which module its hook
+looks for.
+
+* **node-gyp** addons link `<nodedir>\$(Configuration)\node.lib` (or the downloaded `<arch>\node.lib`)
+  and delay-load `node.exe` (`addon.gypi`: `DelayLoadDLLs` = `node.exe`, plus `win_delay_load_hook.cc`).
+  cmake-js also delay-loads `NODE.EXE`.
+  * **Recent node-gyp (>= 11.2.0**; the `libnode.dll` lookup was added in 11.1.0, which did not compile
+    when `UNICODE` was defined, fixed in 11.2.0): the hook tries `GetModuleHandle("libnode.dll")` first,
+    then `GetModuleHandle(NULL)`. Under `python.exe` + nodebridge `libnode.dll` is already loaded, so
+    these addons **work**.
+  * **Old node-gyp** (e.g. 8.4.1 / 9.4.1, still pulled in by some global tools): the hook only calls
+    `GetModuleHandle(NULL)`. It works under a shared-build `node.exe` (its exports are forwarders to
+    `libnode.dll`) but **fails under `python.exe`** (symbols are resolved against `python.exe`:
+    missing procedure / crash). The forwarder `node.dll` does **not** help here: the addon asks for
+    `node.exe`, and nothing asks for `node.dll`.
+  * **Hook disabled** (`'win_delay_load_hook': 'false'` in the addon's `binding.gyp`): `node.exe` is a
+    normal (hard) import, so the addon cannot even be loaded in `python.exe`.
+* **cmake-js** addons (e.g. `zeromq`) delay-load `node.exe`, but the hook first looks up
+  `GetModuleHandle("node.dll")` / `("nw.dll")`. The forwarder `node.dll` above covers this case.
+* **Hard import of `libnode.dll`**: works directly in both hosts.
+
+| import name (`dumpbin /imports`) | delay-load hook looks up | shared `node.exe` | `python.exe` + nodebridge | fix |
+| --- | --- | --- | --- | --- |
+| `node.exe`, delay-loaded | recent node-gyp (>= 11.2.0): `libnode.dll`, then host exe | works | works | none |
+| `node.exe`, delay-loaded | old node-gyp: host exe only | works | **fails** | rebuild with a recent node-gyp (below) |
+| `node.exe`, hard import | none (hook disabled) | works | **fails** (cannot load) | re-enable the hook, or link `libnode.lib` |
+| `node.exe`, delay-loaded | cmake-js: `node.dll` / `nw.dll`, then host exe | works | works if `node.dll` is loaded | nodebridge's forwarder `node.dll` (previous section) |
+| `libnode.dll`, hard import | none | works | works | none |
+
+**Local source trees.** With `--nodedir=C:\Users\<you>\node24`, `<nodedir>\Release` is a junction to
+`out\Release`, whose `node.lib` is the import library of `node.exe`, so the addon imports `node.exe` and
+relies on the delay-load hook above. nodebridge avoids that: see the next section. `node_fwd.lib` is
+only used by nodebridge's `setup.py`; node-gyp and cmake-js never look for it.
+
+**Recommended: build every addon against nodebridge's SDK (`npm_config_nodedir`).** node-gyp links
+`<nodedir>\$(Configuration)\node.lib` and nothing else. nodebridge ships a node-gyp SDK directory in
+the package, `nodebridge/node/`, with the same layout in both build modes:
+
+| path in `nodebridge/node/` | wheel with a prebuilt libnode (`NODEBRIDGE_BUNDLE_RUNTIME=1`) | build against a local source tree (default) |
+| --- | --- | --- |
+| `include/node/**` | headers of the fetched release | headers of **that tree**, produced by its own `tools/install.py install --headers-only` (a hand-made copy plus a warning only if that script is unusable); downloaded headers are never used |
+| `Release/node.lib` | copy of `libnode.lib` | **copy** (not a link) of `<tree>\out\Release\libnode.lib` |
+| `Debug/node.lib` | - | copy of `<tree>\out\Debug\libnode.lib`, if that build exists |
+| `node_modules/npm/**` | npm | - (npm is taken from `<tree>\deps\npm`) |
+
+`Release\node.lib` is always the import library of **`libnode.dll`**; the tree's own
+`out\Release\node.lib` (import library of `node.exe`) is never used. `setup.py` checks the copy and
+fails the build if it does not target `libnode.dll` (`NODEBRIDGE_SDK_VALIDATE=0` turns that error into
+a warning; `NODEBRIDGE_BUNDLE_NODE_SDK=0` skips the SDK). It is regenerated only when `libnode.lib`,
+`node_version.h`, `config.gypi` or `common.gypi` of the tree changed (SHA-256), and `_node_runtime.py`
+records `SDK_DIR`, `SDK_SOURCE` (`tree` / `download`), `SDK_NODE_LIB_SHA256`, `SDK_TREE` and
+`SDK_TREE_LIBNODE_LIB`. Because the SDK is a copy, rebuilding Node.js later leaves it stale until
+nodebridge is rebuilt / reinstalled; `python -m nodebridge.sdk --check` reports that.
+
+Point node-gyp at it, once per shell (or in the project's `.npmrc`: `nodedir=<printed path>`):
+
+```powershell
+python -m nodebridge.sdk --env --shell powershell | Invoke-Expression    # $env:npm_config_nodedir = '...'
+npm rebuild <pkg>                                                         # or: npm install, node-gyp rebuild
+```
+```bat
+for /f "delims=" %i in ('python -m nodebridge.sdk --env --shell cmd') do %i
+```
+```bash
+eval "$(python -m nodebridge.sdk --env --shell bash)"
+```
+
+| command | output |
+| --- | --- |
+| `python -m nodebridge.sdk --print-nodedir` | absolute SDK directory |
+| `python -m nodebridge.sdk --env [--shell powershell\|cmd\|bash]` | `npm_config_nodedir=<dir>`, or the set-command of that shell |
+| `python -m nodebridge.sdk --check` | verifies headers (+ `common.gypi` / `config.gypi`), `Release\node.lib` -> `libnode.dll` and staleness; exit code 1 on problems |
+
+From Python: `nodebridge.sdk.get_nodedir()` (warns when the SDK is stale) and `nodebridge.sdk.npm_env()`
+(`{"npm_config_nodedir": ...}`, to merge into the environment of `subprocess` calls). `python -m
+nodebridge npm ...` already sets `npm_config_nodedir` to the same directory for you.
+
+Addons compiled this way import `libnode.dll` directly, so they load in a shared-build `node.exe` and in
+`python.exe`, whatever node-gyp version compiled them and whether the delay-load hook is enabled.
+Verify with `dumpbin /imports foo.node`: it lists `libnode.dll` (not `node.exe`).
+
+Limits (`npm_config_nodedir` is only read by node-gyp):
+
+* **Prebuilt binaries** (prebuild / prebuildify / node-pre-gyp) are not compiled at all: set
+  `npm_config_build_from_source=true` (see below) so that they are built from source against the SDK.
+* **cmake-js and napi-rs** builds ignore `nodedir`; they keep working through the forwarder `node.dll`
+  (previous section).
+* **Packages that hardcode a lib path** in `binding.gyp` (their own `node.lib` / `libraries` entries) are
+  not redirected and must be fixed in the package or patched locally.
+
+**Fixes**
+
+* **Rebuild with a recent node-gyp.** Check which node-gyp a project resolves, then rebuild:
+  ```bat
+  npm ls node-gyp
+  npm rebuild <pkg>
+  ```
+  npm runs its bundled node-gyp (12.2.0 in npm 11.12.0 here). A package can still pull in an old copy
+  as a dependency; force a recent one with npm `overrides` in the project's `package.json`:
+  ```json
+  { "overrides": { "node-gyp": "^12" } }
+  ```
+  or point npm at a recent node-gyp (`npm_config_node_gyp` is passed to lifecycle scripts):
+  ```bat
+  set npm_config_node_gyp=<path to a recent node-gyp>\bin\node-gyp.js
+  npm rebuild <pkg>
+  ```
+* **Prebuilt binaries** (prebuild / prebuildify / node-pre-gyp) may have been built with an old hook.
+  Force a source build with a recent node-gyp, or ask upstream to rebuild. `--build-from-source` is a
+  node-pre-gyp option, not an npm option: npm 11 only warns
+  (`Unknown cli config "--build-from-source"`) and forwards it to install scripts as
+  `npm_config_build_from_source`, which only node-pre-gyp reads. Use the environment variable:
+  ```bat
+  set npm_config_build_from_source=true
+  npm rebuild <pkg>
+  ```
+  Addons that simply compile from source (plain node-gyp install script) are rebuilt by
+  `npm rebuild <pkg>` without it.
+* **Hook disabled in `binding.gyp`:** remove the `'win_delay_load_hook': 'false'` override (node-gyp's
+  `addon.gypi` sets it to `'true'` by default) and rebuild; or link the addon against `libnode.lib`, so
+  that its import name is `libnode.dll`.
+
+**Diagnostics** (run `dumpbin` from a VS developer prompt):
+
+```bat
+dumpbin /imports foo.node
+```
+
+`Section contains the following imports:` lists hard imports; `Section contains the following delay load
+imports:` lists delay-loaded ones. The DLL names there (`node.exe`, `node.dll`, `libnode.dll`) are the
+"import name" column above. `dumpbin /dependents foo.node` gives the same list in short form.
+
+To tell the new node-gyp hook from the old one, look for the string `libnode.dll` in the binary:
+
+```powershell
+Select-String -Path foo.node -Pattern libnode.dll -Encoding ascii
+```
+```bat
+findstr /m libnode.dll foo.node
+```
+
+A match in an addon whose delay-load section names `node.exe` means the new hook
+(`GetModuleHandle("libnode.dll")`) is present. Caveat: an addon that hard-imports `libnode.dll` also
+contains the string, so always read it together with `dumpbin /imports`.
 
 #### Prebuilt Windows libnode
 

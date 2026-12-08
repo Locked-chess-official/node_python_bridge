@@ -93,7 +93,7 @@ def _read_version(include_dirs) -> tuple[str | None, int | None]:
 def _load_config_gypi(path: Path) -> dict:
     try:
         text = path.read_text(errors="replace")
-        text = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+        text = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
         return ast.literal_eval(text)
     except Exception:
         return {}

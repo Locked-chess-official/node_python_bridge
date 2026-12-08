@@ -34,12 +34,17 @@
 # (pyproject [build-system] requires) because its import-table rewrite is reused.
 name: wheels
 
+# Manual only: push / pull_request run tests.yml (tests + lint), never the wheel matrix.
 on:
-  push:
-    branches: [master]
-    tags: ["v*"]
-  pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new manual run on the same ref cancels the older one (except on master).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref_name }}
+  cancel-in-progress: ${{ github.ref_name != 'master' }}
 
 jobs:
   windows:
@@ -127,6 +132,38 @@ jobs:
           } else {
             echo "::warning::no bundled node.exe (libnode release without node.exe): skipping the npm check"
           }
+      # ---- full test suite against the INSTALLED wheel (not the source tree) ------------------
+      # Same checkout, same Python/arch as the wheel; nodebridge comes from the venv's site-packages
+      # (test/load_nodebridge.py prefers an importable install over src/), while tools/, setup.py and
+      # test/ are exercised from the checkout. Windows-only compatibility tests (node.dll forwarder,
+      # MSVC, VC runtime bundling, npm lifecycle with the bundled node.exe, zeromq) RUN here.
+      - uses: actions/setup-node@v4                 # npm for `npm install zeromq` below
+        if: matrix.arch != 'x86'
+        with:
+          node-version: 24
+      - name: Install zeromq for the native-addon exit test (win-x64 / win-arm64 prebuilds only)
+        if: matrix.arch != 'x86'                    # no x86 prebuild (would need a cmake source build): test is skipped
+        continue-on-error: ${{ matrix.arch == 'arm64' }}   # arm64 prebuild availability not proven yet: skip, don't fail
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\addon" | Out-Null
+          npm install --prefix "$env:RUNNER_TEMP\addon" zeromq
+          if ($LASTEXITCODE) { exit 1 }
+          if (-not (Test-Path "$env:RUNNER_TEMP\addon\node_modules\zeromq")) { exit 1 }
+          "NODEBRIDGE_TEST_ADDON_DIR=$env:RUNNER_TEMP\addon" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: Full test suite (python -m unittest discover -s test) against the installed wheel
+        shell: pwsh
+        run: |
+          $py = "$env:RUNNER_TEMP\venv-smoke\Scripts\python.exe"
+          & $py -m pip install setuptools delvewheel     # test_node_dll loads setup.py; test_vcruntime_bundle needs delvewheel
+          if ($LASTEXITCODE) { exit 1 }
+          # a real libnode.dll of this arch for the forwarder checks (fetched by the build above)
+          $lib = Get-ChildItem build\libnode-prebuilt\*\out\Release\libnode.dll -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($lib) { $env:NODEBRIDGE_TEST_LIBNODE = $lib.FullName }
+          & $py -c "import nodebridge, sys; print(nodebridge.__file__); sys.exit(0 if 'site-packages' in nodebridge.__file__ else 'tests would not exercise the installed wheel')"
+          if ($LASTEXITCODE) { exit 1 }
+          & $py -m unittest discover -s test -v
+          if ($LASTEXITCODE) { exit 1 }
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-windows-${{ matrix.arch }}-${{ matrix.python }}

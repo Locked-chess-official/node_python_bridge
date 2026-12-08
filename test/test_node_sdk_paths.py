@@ -181,6 +181,7 @@ class SdkPathsTest(unittest.TestCase):
         vals = {k.lower(): v for k, v in os.environ.items() if "nodedir" in k.lower()}
         return vals.get("npm_config_nodedir")
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows layout: node.exe tree -> SDK cache with Release\\node.lib copied from libnode.lib")
     def test_node_source_dir_tree_supplies_headers_and_nodedir(self):
         make_sdk(self.bundled)
         tree = make_tree(self.tmp / "node24")
@@ -252,6 +253,7 @@ class SdkPathsTest(unittest.TestCase):
             self.rt.NODE_ENV = "custom"
             self.assertEqual((Path(nodebridge.include_dir()) / "node.h").read_text(), "// tree node.h\n")
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows layout: node.exe tree -> SDK cache with Release\\node.lib copied from libnode.lib")
     def test_sdk_cache_refreshes_when_tree_changes(self):
         tree = make_tree(self.tmp / "node24")
         os.environ["NODE_SOURCE_DIR"] = str(tree)

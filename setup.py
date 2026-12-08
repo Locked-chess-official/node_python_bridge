@@ -36,6 +36,13 @@ How libnode is shipped depends on the platform:
     ('custom': its out/Release/node is used for npm scripts) or the system
     libnode ('system': node / PATH are never touched).
 
+Node SDK (Windows): nodebridge/node/ (node-gyp --nodedir layout: include/node, Release/node.lib =
+a copy of libnode.lib) is shipped in the bundled wheel AND in link mode against a local source tree
+(headers from the tree's own tools/install.py --headers-only, validated copy of
+<tree>/out/Release/libnode.lib; see ship_tree_sdk()). `python -m nodebridge.sdk --env` prints
+npm_config_nodedir for it, so node-gyp builds link libnode.lib, never node.exe's import library.
+NODEBRIDGE_BUNDLE_NODE_SDK=0 skips it, NODEBRIDGE_SDK_VALIDATE=0 downgrades the node.lib check.
+
 Prebuilt Windows libnode: on Windows, if NODE_SOURCE_DIR / NODE_LIBRARY are unset
 and no local shared tree is found, setup.py automatically downloads a trimmed
 tree from Locked-chess-official/windows_node_build (default tag v26.14.0, overridable
@@ -54,9 +61,10 @@ NODE_PREFER_STATIC=1, NODEBRIDGE_DEBUG=1 (debug info).
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import os
-import re
 import shutil
+import subprocess
 import sys
 import sysconfig
 from pathlib import Path
@@ -80,6 +88,20 @@ NODE_DLL_BUILD = ROOT / "build" / "node-dll"      # scratch + node_fwd.lib (impo
 GEN_DIR = ROOT / "build" / "gen"
 PKG_SRC = ROOT / "src" / "nodebridge"
 RUNTIME_INFO = "_node_runtime.py"
+
+
+_SDK_HELPERS = None
+
+
+def _load_sdk_helpers():
+    """src/nodebridge/sdk.py by file path (stdlib only): the same import-library checks the
+    `python -m nodebridge.sdk --check` command runs. The package itself is never imported here."""
+    global _SDK_HELPERS
+    if _SDK_HELPERS is None:
+        spec = importlib.util.spec_from_file_location("_nodebridge_sdk_build", PKG_SRC / "sdk.py")
+        _SDK_HELPERS = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_SDK_HELPERS)
+    return _SDK_HELPERS
 
 BUNDLE_ENV = "NODEBRIDGE_BUNDLE_RUNTIME"
 LEGACY_BUNDLE_ENV = "NODEBRIDGE_BUNDLE_LIBNODE"
@@ -280,6 +302,172 @@ def ship_node_sdk(dest_pkg: Path, node) -> Path | None:
     if not npm_files:
         print(f"[nodebridge] warning: {npm} not found; npm is not bundled")
     return sdk
+
+
+# ---------------------------------------------------------------------------
+# SDK generated from a local Node.js source tree (link mode, Windows): nodebridge/node/
+#
+# Same layout and location as the SDK of a wheel that bundles a prebuilt libnode (see above), so
+# `npm_config_nodedir=<nodebridge>/node` (python -m nodebridge.sdk --env) makes node-gyp link
+# libnode.lib for every addon it compiles:
+#   include/node/**     headers produced by the TREE's own tools/install.py --headers-only
+#                       (never downloaded headers); copy logic + warning only if that is unusable
+#   Release/node.lib    COPY of <tree>/out/Release/libnode.lib (never the tree's out/Release/node.lib,
+#                       which is node.exe's import library)
+#   Debug/node.lib      COPY of <tree>/out/Debug/libnode.lib, if that build exists
+# Regenerated only when libnode.lib / node_version.h / config.gypi / common.gypi changed (SHA-256).
+# NODEBRIDGE_BUNDLE_NODE_SDK=0 disables it, NODEBRIDGE_SDK_VALIDATE=0 only downgrades the
+# "node.lib does not target libnode.dll" error to a warning.
+# ---------------------------------------------------------------------------
+SDK_VALIDATE_ENV = "NODEBRIDGE_SDK_VALIDATE"
+_TREE_SDK_VERSION = "tree-sdk-1"
+
+
+def tree_sdk_wanted(node, env_kind: str, root: Path | None) -> bool:
+    """Link mode on Windows against a custom shared source tree."""
+    return (IS_WIN and not bundle_runtime() and node.kind == "shared" and env_kind == "custom"
+            and root is not None
+            and os.environ.get(NODE_SDK_ENV, "").strip().lower() not in ("0", "false", "no", "off"))
+
+
+def _sha(p: Path) -> str:
+    return _load_sdk_helpers().sha256_file(p)
+
+
+def _tree_header_inputs(root: Path) -> str:
+    parts = [_TREE_SDK_VERSION, str(root)]
+    for rel in ("src/node_version.h", "config.gypi", "common.gypi", "tools/install.py"):
+        f = root / rel
+        parts.append(f"{rel}={_sha(f) if f.is_file() else '-'}")
+    for rel in ("src/node.h", "src/node_api.h", "deps/v8/include/v8-version.h", "deps/uv/include/uv/version.h"):
+        f = root / rel
+        parts.append(f"{rel}={f.stat().st_size}:{f.stat().st_mtime_ns}" if f.is_file() else f"{rel}=-")
+    return "\n".join(parts)
+
+
+def _install_py_headers(root: Path, stage: Path) -> bool:
+    """Headers into stage/include/node with the tree's tools/install.py (headers-only mode)."""
+    script = root / "tools" / "install.py"
+    if not script.is_file() or not (root / "config.gypi").is_file():
+        return False
+    try:
+        if "--headers-only" not in script.read_text(encoding="utf-8", errors="replace"):
+            return False                     # an install.py without the headers-only CLI
+    except OSError:
+        return False
+    shutil.rmtree(stage, ignore_errors=True)
+    stage.mkdir(parents=True)
+    cmd = [sys.executable, str(script), "install", "--headers-only", "--dest-dir", str(stage),
+           "--prefix", "/", "--silent"]
+    try:
+        r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"[nodebridge] warning: {script} could not be run: {e}")
+        return False
+    inc = stage / "include" / "node"
+    ok = r.returncode == 0 and all((inc / h).is_file() for h in ("node.h", "node_version.h", "common.gypi"))
+    if not ok:
+        print(f"[nodebridge] warning: {script} failed (exit {r.returncode}): "
+              f"{(r.stderr or r.stdout).strip()[-400:]}")
+    return ok
+
+
+def _tree_headers(root: Path) -> tuple[Path, str]:
+    """(directory containing include/node/..., how it was made: 'install.py' | 'copy'), cached under
+    build/tree-sdk-headers/ so the in-place and the build/lib copy share one generation."""
+    cache = ROOT / "build" / "tree-sdk-headers"
+    stamp_file = cache / "stamp.txt"
+    want = _tree_header_inputs(root)
+    if (cache / "include" / "node" / "node.h").is_file() and stamp_file.is_file():
+        have = stamp_file.read_text(encoding="utf-8").split("\n", 1)
+        if len(have) == 2 and have[1] == want:
+            return cache, have[0]
+    stage = ROOT / "build" / f"tree-sdk-stage-{os.getpid()}"
+    how = "install.py"
+    if not _install_py_headers(root, stage):
+        how = "copy"
+        print(f"[nodebridge] warning: tools/install.py of {root} is unusable; copying the public headers "
+              "by hand (the OpenSSL headers are not included)")
+        shutil.rmtree(stage, ignore_errors=True)
+        for src, rel in _sdk_header_map(root):
+            _copy_if_changed(src, stage / "include" / "node" / rel)
+        if not (stage / "include" / "node" / "node.h").is_file():
+            shutil.rmtree(stage, ignore_errors=True)
+            raise SystemExit(f"[nodebridge] error: cannot produce the Node headers of {root} "
+                             "(no usable tools/install.py and no src/node.h)")
+    shutil.rmtree(cache, ignore_errors=True)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(stage, cache)
+    stamp_file.write_text(how + "\n" + want, encoding="utf-8")
+    return cache, how
+
+
+def ship_tree_sdk(dest_pkg: Path, node, root: Path) -> dict | None:
+    """Create dest_pkg/node from the source tree `root`. Returns the values recorded in
+    _node_runtime.py (SDK_*) or None when there is nothing to ship."""
+    helpers = _load_sdk_helpers()
+    sdk = dest_pkg / NODE_SDK_DIR
+    linked = Path(node.library)
+    rel_lib = root / "out" / "Release" / "libnode.lib"
+    if not rel_lib.is_file():
+        rel_lib = linked if linked.name.lower() == "libnode.lib" and linked.is_file() else None
+    if rel_lib is None:
+        print(f"[nodebridge] warning: {root}\\out\\Release\\libnode.lib not found; no Node SDK in the package")
+        return None
+    libs = [("Release", rel_lib)]
+    dbg = root / "out" / "Debug" / "libnode.lib"
+    if dbg.is_file() and not _same_file(dbg, rel_lib):
+        libs.append(("Debug", dbg))
+
+    # node.lib must be the import library of libnode.dll: checked before anything is touched
+    for cfg, lib in libs:
+        msg = helpers.libnode_lib_problem(lib)
+        if msg:
+            if os.environ.get(SDK_VALIDATE_ENV, "").strip().lower() in ("0", "false", "no", "off"):
+                print(f"[nodebridge] warning ({SDK_VALIDATE_ENV}=0): {msg}")
+            else:
+                raise SystemExit(f"[nodebridge] error: cannot create the Node SDK ({cfg}\\node.lib): {msg}\n"
+                                 f"Rebuild Node.js with `vcbuild.bat release <arch> dll` or set "
+                                 f"{SDK_VALIDATE_ENV}=0 / {NODE_SDK_ENV}=0.")
+
+    lib_hashes = {cfg: _sha(lib) for cfg, lib in libs}
+    stamp = "\n".join([_TREE_SDK_VERSION, str(root), _tree_header_inputs(root)] +
+                      [f"{cfg}={lib}|{lib_hashes[cfg]}" for cfg, lib in libs])
+    record = {
+        "SDK_DIR": NODE_SDK_DIR, "SDK_SOURCE": "tree", "SDK_NODE_LIB_SHA256": lib_hashes["Release"],
+        "SDK_TREE": str(root), "SDK_TREE_LIBNODE_LIB": str(rel_lib),
+    }
+    marker = _sdk_marker_path(dest_pkg)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+
+    def recorded_how() -> str | None:
+        """How the headers were made, when the SDK on disk matches this stamp exactly."""
+        if not (sdk / "include" / "node" / "node.h").is_file() or not marker.exists():
+            return None
+        text, _, how_ = marker.read_text(encoding="utf-8").rpartition("\nheaders=")
+        if text != stamp:
+            return None
+        ok = all((sdk / cfg / "node.lib").is_file() and _sha(sdk / cfg / "node.lib") == h
+                 for cfg, h in lib_hashes.items())
+        return how_ if ok else None
+
+    how = recorded_how()
+    if how:
+        print(f"[nodebridge] Node SDK (tree) up to date: {sdk}")
+        return {**record, "SDK_HEADERS": how}
+    headers_dir, how = _tree_headers(root)
+    if sdk.exists():
+        shutil.rmtree(sdk)
+    sdk.mkdir(parents=True)
+    shutil.copytree(headers_dir / "include", sdk / "include")
+    for cfg, lib in libs:
+        (sdk / cfg).mkdir(parents=True, exist_ok=True)
+        shutil.copy2(lib, sdk / cfg / "node.lib")          # a copy, never a link
+    marker.write_text(f"{stamp}\nheaders={how}", encoding="utf-8")
+    print(f"[nodebridge] Node SDK from the source tree {root} in {sdk}: headers via {how}, "
+          f"{' + '.join(c + '/node.lib' for c, _ in libs)} copied from libnode.lib "
+          f"(sha256 {lib_hashes['Release'][:12]})")
+    return {**record, "SDK_HEADERS": how}
 
 
 def _module_glob_names(dest_dir: Path) -> list[Path]:
@@ -578,6 +766,7 @@ class NodeBuildExt(build_ext):
         recorded_exe = str(exe_src) if exe_src is not None and not bundled else None
         # Bundled (copy) mode: everything needed at run time is inside the package, so no
         # build-machine path is recorded (CI temp dirs, fetched trees, local checkouts).
+        source_kind = env_kind               # custom / prebuilt / system, before 'bundled' replaces it
         if bundled:
             link_dirs = []
             recorded_npm = None
@@ -617,6 +806,24 @@ class NodeBuildExt(build_ext):
                     print(f"[nodebridge] removing stale {stale.name} (link mode)")
                     _remove(stale)
 
+        # Node SDK (nodebridge/node/, node-gyp --nodedir layout): bundled -> from the fetched/linked tree
+        # incl. npm; link mode against a source tree -> generated from that tree (headers via the
+        # tree's tools/install.py, Release/node.lib = copy of libnode.lib). See ship_tree_sdk().
+        sdk = dest_dir / NODE_SDK_DIR
+        sdk_rec = {"SDK_DIR": None, "SDK_SOURCE": None, "SDK_NODE_LIB_SHA256": None,
+                   "SDK_TREE": None, "SDK_TREE_LIBNODE_LIB": None, "SDK_HEADERS": None}
+        if bundle_node_sdk():
+            if ship_node_sdk(dest_dir, node) is not None:
+                own_lib = sdk / "Release" / "node.lib"
+                sdk_rec.update(SDK_DIR=NODE_SDK_DIR,
+                               SDK_SOURCE="download" if source_kind == "prebuilt" else "tree",
+                               SDK_NODE_LIB_SHA256=_sha(own_lib) if own_lib.is_file() else None,
+                               SDK_HEADERS="copy")
+        elif tree_sdk_wanted(node, source_kind, tree):
+            sdk_rec.update(ship_tree_sdk(dest_dir, node, tree) or {})
+        if sdk_rec["SDK_DIR"] is None and sdk.exists() and _sdk_marker_path(dest_dir).exists():
+            shutil.rmtree(sdk)          # NODEBRIDGE_BUNDLE_NODE_SDK=0 / nothing to ship any more
+
         info = dest_dir / RUNTIME_INFO
         text = ("# Generated by setup.py -- do not edit.\n"
                 f"# {BUNDLE_ENV}={'1' if bundled else '0'} at build time (Windows only).\n"
@@ -645,15 +852,19 @@ class NodeBuildExt(build_ext):
                 f"NODE_DLL = {recorded_node_dll!r}\n"
                 "# True: the extension imports node.dll (linked against its import library), so it is\n"
                 "# loaded by the loader and needs no run-time preload; False: it imports libnode.dll\n"
-                f"LINKS_NODE_DLL = {bool(has_node_dll and getattr(self, '_node_implib', None))!r}\n")
+                f"LINKS_NODE_DLL = {bool(has_node_dll and getattr(self, '_node_implib', None))!r}\n"
+                "# Node SDK shipped in the package (python -m nodebridge.sdk): path relative to the package,\n"
+                "# 'download' (prebuilt libnode release) | 'tree' (local source tree; SDK_TREE and\n"
+                "# SDK_TREE_LIBNODE_LIB are recorded in link mode only, to detect a stale SDK),\n"
+                "# SHA-256 of Release/node.lib (= copy of libnode.lib), how the headers were made\n"
+                f"SDK_DIR = {sdk_rec['SDK_DIR']!r}\n"
+                f"SDK_SOURCE = {sdk_rec['SDK_SOURCE']!r}\n"
+                f"SDK_NODE_LIB_SHA256 = {sdk_rec['SDK_NODE_LIB_SHA256']!r}\n"
+                f"SDK_TREE = {sdk_rec['SDK_TREE']!r}\n"
+                f"SDK_TREE_LIBNODE_LIB = {sdk_rec['SDK_TREE_LIBNODE_LIB']!r}\n"
+                f"SDK_HEADERS = {sdk_rec['SDK_HEADERS']!r}\n")
         if not info.exists() or info.read_text(encoding="utf-8") != text:
             info.write_text(text, encoding="utf-8")
-
-        sdk = dest_dir / NODE_SDK_DIR
-        if bundle_node_sdk():
-            ship_node_sdk(dest_dir, node)
-        elif sdk.exists() and _sdk_marker_path(dest_dir).exists():
-            shutil.rmtree(sdk)          # NODEBRIDGE_BUNDLE_NODE_SDK=0
 
     def get_outputs(self):
         # let bdist_wheel / editable installs know about the generated file
