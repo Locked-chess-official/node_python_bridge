@@ -54,10 +54,10 @@ jobs:
       ARCH: ${{ inputs.arch }}
       USE_PREBUILT: ${{ inputs.use_prebuilt && (inputs.prebuilt_url != '' || inputs.prebuilt_repo != '') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # ---- 1. prebuilt -------------------------------------------------------
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         if: env.USE_PREBUILT == 'true'
         with:
           python-version: "3.12"
@@ -80,7 +80,7 @@ jobs:
       # ---- 2. source build (fallback) -----------------------------------------
       - id: cache
         if: env.USE_PREBUILT != 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: libnode
           key: libnode-windows-${{ inputs.arch }}-${{ inputs.node_ref }}-v2
@@ -114,7 +114,7 @@ jobs:
           Copy-Item "$s\out\Release\libnode.dll", "$s\out\Release\libnode.lib" "$d\out\Release\"
           exit 0
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: libnode-windows
           path: libnode

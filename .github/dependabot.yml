@@ -1,0 +1,44 @@
+# Dependabot: weekly update PRs for GitHub Actions and the dependency manifests in this repo.
+# Node.js source tags / prebuilt libnode release tags (tools/fetch_libnode.py, libnode.yml inputs)
+# are pinned on purpose and are not managed here.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  # pyproject.toml [build-system] requires (setuptools, wheel, delvewheel)
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      python-build:
+        patterns:
+          - "*"
+    ignore:
+      # delvewheel is capped at <2 on purpose (VC runtime bundling behaviour of 1.x)
+      - dependency-name: delvewheel
+        update-types: ["version-update:semver-major"]
+
+  # root package.json = pybridge demo addon (node-addon-api, bindings); package-lock.json is gitignored
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      npm:
+        patterns:
+          - "*"
+    ignore:
+      # node-addon-api ^6: a major bump (latest 8.x) may change the C++ wrapper API used by pybridge
+      - dependency-name: node-addon-api
+        update-types: ["version-update:semver-major"]

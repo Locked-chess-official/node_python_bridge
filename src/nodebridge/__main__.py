@@ -372,12 +372,14 @@ def prepare_npm_env(args: list[str]) -> Path | None:
     Node SDK: point node-gyp (run by npm for native addons) at the Node SDK of node_dir().
 
     When an SDK is selected ($NODEBRIDGE_NODE_DIR or the bundled nodebridge/node/), every
-    ambient npm_config_nodedir / npm_package_config_node_gyp_nodedir is removed and
-    npm_config_nodedir is set to that SDK. node-gyp applies these environment variables after
-    parsing its command line, so an ambient value would otherwise win over the bundled SDK.
+    ambient npm_config_nodedir / npm_package_config_node_gyp_nodedir is removed and the SDK is
+    set through the variable that matches the npm version (nodebridge.sdk.nodedir_env_names():
+    npm_package_config_node_gyp_nodedir for npm >= 11, npm_config_nodedir for older npm, both if
+    the version is unknown; npm >= 11 warns `Unknown env config "nodedir"` about npm_config_*).
+    node-gyp applies these environment variables after parsing its command line, so an ambient
+    value would otherwise win over the bundled SDK.
     Exception: if the npm command line itself contains --nodedir, the variables are only
     removed, so that explicit argument is honoured.
-    (npm prints a harmless `Unknown env config "nodedir"` warning for npm_config_nodedir.)
     Without an SDK nothing is changed.
     """
     exe = find_node_exe()
@@ -392,7 +394,9 @@ def prepare_npm_env(args: list[str]) -> Path | None:
         if _NODEDIR_ENV_RE.match(key):
             del os.environ[key]
     if not _has_nodedir_arg(args):
-        os.environ["npm_config_nodedir"] = sdk
+        from . import sdk as _sdk
+        for name in _sdk.nodedir_env_names():
+            os.environ[name] = sdk
     return exe
 
 

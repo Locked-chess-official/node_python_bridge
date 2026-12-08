@@ -34,6 +34,8 @@ from nodebridge import __main__ as nbmain  # noqa: E402
 from nodebridge import sdk  # noqa: E402
 
 IS_WIN = sys.platform == "win32"
+OLD = "npm_config_nodedir"
+NEW = "npm_package_config_node_gyp_nodedir"
 LIBNODE_LIB = b"!<arch>\n/ 0 0\n\x00libnode.dll\x00 napi_create_function \x00libnode.dll\x00"
 NODE_EXE_LIB = b"!<arch>\n/ 0 0\n\x00node.exe\x00 napi_create_function \x00node.exe\x00"
 STATIC_LIB = b"!<arch>\nlibnode.obj/ 0 0 0 100644 12\n`\nMZ code only, no import members"
@@ -295,17 +297,43 @@ class CliTest(unittest.TestCase):
         rc, out, _ = run_cli("--print-nodedir")
         self.assertEqual((rc, out.strip()), (0, str(self.d.resolve())))
 
-    def test_env_plain_and_per_shell(self):
+    def env_lines(self, names, d, shell):
+        bs = chr(92)
+        if shell is None:
+            return [f"{n}={d}" for n in names]
+        if shell == "powershell":
+            return [f"$env:{n} = '{d}'" for n in names]
+        if shell == "cmd":
+            return [f'set "{n}={d}"' for n in names]
+        return [f"export {n}='{d.replace(bs, '/')}'" for n in names]
+
+    def test_env_per_shell_for_each_npm_version(self):
+        """--env output depends on the npm version: >= 11 new variable, < 11 old one, unknown both."""
         d = str(self.d.resolve())
-        self.assertEqual(run_cli("--env")[1].strip(), f"npm_config_nodedir={d}")
-        self.assertEqual(run_cli("--env", "--shell", "powershell")[1].strip(), f"$env:npm_config_nodedir = '{d}'")
-        self.assertEqual(run_cli("--env", "--shell", "cmd")[1].strip(), f'set "npm_config_nodedir={d}"')
-        self.assertEqual(run_cli("--env", "--shell", "bash")[1].strip(),
-                         f"export npm_config_nodedir='{d.replace(chr(92), '/')}'")
+        cases = {"12.0.0": (NEW,), "11.0.0": (NEW,), "10.9.2": (OLD,), "6.14.0": (OLD,), None: (OLD, NEW)}
+        for ver, names in cases.items():
+            for shell in (None, "powershell", "cmd", "bash"):
+                argv = ["--env"] + (["--shell", shell] if shell else [])
+                with self.subTest(npm=ver, shell=shell), \
+                        mock.patch.object(sdk, "detect_npm_version", lambda npm_version=None, v=ver: (v, "mock")):
+                    rc, out, err = run_cli(*argv)
+                    self.assertEqual((rc, err), (0, ""))
+                    self.assertEqual(out.splitlines(), self.env_lines(names, d, shell))
+
+    def test_env_npm_version_option_overrides_detection(self):
+        d = str(self.d.resolve())
+        with mock.patch.object(sdk, "_nodebridge_npm", lambda: ("11.6.1", "mock")), \
+                mock.patch.object(sdk, "_path_npm", lambda: None):
+            sdk._npm_version_cache.clear()
+            self.assertEqual(run_cli("--env", "--npm-version", "10.2.3")[1].splitlines(), [f"{OLD}={d}"])
+            self.assertEqual(run_cli("--env", "--npm-version", "11.0.0")[1].splitlines(), [f"{NEW}={d}"])
+            rc, _, err = run_cli("--env", "--npm-version", "eleven")
+            self.assertEqual(rc, 2)
+            self.assertIn("--npm-version", err)
 
     def test_shell_quoting(self):
-        self.assertEqual(sdk.format_env("C:\\it's", "powershell"), "$env:npm_config_nodedir = 'C:\\it''s'")
-        self.assertEqual(sdk.format_env("/it's", "bash"), "export npm_config_nodedir='/it'\\''s'")
+        self.assertEqual(sdk.format_env("C:\\it's", "powershell", (OLD,)), "$env:npm_config_nodedir = 'C:\\it''s'")
+        self.assertEqual(sdk.format_env("/it's", "bash", (OLD,)), "export npm_config_nodedir='/it'\\''s'")
         with self.assertRaises(ValueError):
             sdk.format_env("x", "fish")
 
@@ -339,9 +367,12 @@ class CliTest(unittest.TestCase):
                 self.assertTrue(err)
 
     def test_python_api(self):
-        self.assertEqual(sdk.npm_env(), {"npm_config_nodedir": str(self.d)})
+        names = sdk.nodedir_env_names()
+        self.assertEqual(sdk.npm_env(), {n: str(self.d) for n in names})
         self.assertEqual(sdk.get_nodedir(), str(self.d))
-        self.assertEqual(sdk.npm_env(self.tmp), {"npm_config_nodedir": str(self.tmp)})
+        self.assertEqual(sdk.npm_env(self.tmp), {n: str(self.tmp) for n in names})
+        self.assertEqual(sdk.npm_env(npm_version="11.12.0"), {NEW: str(self.d)})
+        self.assertEqual(sdk.npm_env(npm_version="10.9.2"), {OLD: str(self.d)})
         with mock.patch.object(nodebridge, "node_dir", lambda: None):
             self.assertEqual(sdk.npm_env(), {})
 
@@ -352,6 +383,111 @@ class CliTest(unittest.TestCase):
                            env=env, timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("--print-nodedir", r.stdout)
+
+
+class NpmVersionTest(unittest.TestCase):
+    """Which nodedir variable is emitted, and how the npm version is found (detection mocked)."""
+
+    def setUp(self):
+        sdk._npm_version_cache.clear()
+        self.addCleanup(sdk._npm_version_cache.clear)
+        p = mock.patch.dict(os.environ, {}, clear=False)
+        p.start()
+        self.addCleanup(p.stop)
+        os.environ.pop(sdk.NPM_VERSION_ENV, None)
+
+    def test_parse(self):
+        self.assertEqual(sdk.parse_npm_version("11.12.0"), (11, 12, 0))
+        self.assertEqual(sdk.parse_npm_version("v10.9.2\n"), (10, 9, 2))
+        self.assertEqual(sdk.parse_npm_version("11.0.0-pre.1"), (11, 0, 0))
+        self.assertEqual(sdk.parse_npm_version("11"), (11, 0, 0))
+        for bad in (None, "", "npm", "v", "x.1.2"):
+            self.assertIsNone(sdk.parse_npm_version(bad), bad)
+
+    def test_names_by_version(self):
+        for ver, names in {"11.0.0": (NEW,), "11.12.0": (NEW,), "12.1.0": (NEW,),
+                           "10.9.2": (OLD,), "8.19.4": (OLD,), "6.0.0": (OLD,)}.items():
+            with self.subTest(npm=ver):
+                self.assertEqual(sdk.nodedir_env_names(ver), names)
+        with mock.patch.object(sdk, "detect_npm_version", lambda npm_version=None: (None, "not detected")):
+            self.assertEqual(sdk.nodedir_env_names(), (OLD, NEW))       # unknown version -> both
+
+    def test_env_override(self):
+        os.environ[sdk.NPM_VERSION_ENV] = "10.8.1"
+        self.assertEqual(sdk.detect_npm_version(), ("10.8.1", f"${sdk.NPM_VERSION_ENV}"))
+        self.assertEqual(sdk.nodedir_env_names(), (OLD,))
+        self.assertEqual(sdk.detect_npm_version("11.2.0")[0], "11.2.0")      # explicit argument wins
+        self.assertEqual(sdk.nodedir_env_names("11.2.0"), (NEW,))
+        os.environ[sdk.NPM_VERSION_ENV] = "garbage"
+        ver, src = sdk.detect_npm_version()
+        self.assertIsNone(ver)
+        self.assertIn("not a version", src)
+        self.assertEqual(sdk.nodedir_env_names(), (OLD, NEW))
+
+    def test_nodebridge_npm_preferred_over_path(self):
+        with mock.patch.object(sdk, "_nodebridge_npm", lambda: ("11.6.1", "nodebridge npm (x)")), \
+                mock.patch.object(sdk, "_path_npm", lambda: ("10.0.0", "npm on PATH")):
+            self.assertEqual(sdk.detect_npm_version(), ("11.6.1", "nodebridge npm (x)"))
+        sdk._npm_version_cache.clear()
+        with mock.patch.object(sdk, "_nodebridge_npm", lambda: None), \
+                mock.patch.object(sdk, "_path_npm", lambda: ("10.0.0", "npm on PATH")):
+            self.assertEqual(sdk.detect_npm_version(), ("10.0.0", "npm on PATH"))
+            self.assertEqual(sdk.nodedir_env_names(), (OLD,))
+        sdk._npm_version_cache.clear()
+        with mock.patch.object(sdk, "_nodebridge_npm", lambda: None), \
+                mock.patch.object(sdk, "_path_npm", lambda: None):
+            self.assertEqual(sdk.detect_npm_version(), (None, "not detected"))
+            self.assertEqual(sdk.nodedir_env_names(), (OLD, NEW))
+
+    def test_detection_is_cached(self):
+        calls = []
+
+        def fake():
+            calls.append(1)
+            return ("11.6.1", "mock")
+        with mock.patch.object(sdk, "_nodebridge_npm", fake):
+            sdk.detect_npm_version()
+            sdk.detect_npm_version()
+        self.assertEqual(len(calls), 1)
+
+    def test_package_json_version_of_npm_cli(self):
+        tmp = Path(tempfile.mkdtemp(prefix="nb_npmver_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        npm = tmp / "npm"
+        (npm / "bin").mkdir(parents=True)
+        (npm / "package.json").write_text('{"name": "npm", "version": "10.8.2"}')
+        (npm / "bin" / "npm-cli.js").write_text("")
+        self.assertEqual(sdk._package_json_version(npm / "bin" / "npm-cli.js"), "10.8.2")
+        (npm / "package.json").write_text('{"name": "other", "version": "1.0.0"}')
+        self.assertIsNone(sdk._package_json_version(npm / "bin" / "npm-cli.js"))
+
+    def test_info_reports_npm_version_and_variable(self):
+        with mock.patch.object(sdk, "detect_npm_version", lambda npm_version=None: (None, "not detected")):
+            data = sdk.info()
+        self.assertIsNone(data["npm_version"])
+        self.assertIn("both variables", data["nodedir_env"])
+        with mock.patch.object(sdk, "detect_npm_version", lambda npm_version=None: ("11.6.1", "mock")):
+            data = sdk.info()
+        self.assertEqual(data["npm_version"], "11.6.1")
+        self.assertEqual(data["nodedir_env"], NEW)
+
+    def test_prepare_npm_env_uses_the_same_choice(self):
+        tmp = Path(tempfile.mkdtemp(prefix="nb_npmver_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        d = make_sdk(tmp / "sdk")
+        saved = {k: v for k, v in os.environ.items() if "nodedir" in k.lower()}
+        self.addCleanup(lambda: [os.environ.__setitem__(k, v) for k, v in saved.items()])
+        for ver, names in {"11.12.0": (NEW,), "10.9.2": (OLD,), None: (OLD, NEW)}.items():
+            with self.subTest(npm=ver):
+                for k in [k for k in os.environ if "nodedir" in k.lower()]:
+                    del os.environ[k]
+                os.environ["npm_config_nodedir"] = "ambient-old"
+                os.environ["npm_package_config_node_gyp_nodedir"] = "ambient-new"
+                with mock.patch.object(nbmain, "_npm_nodedir", lambda: str(d)), \
+                        mock.patch.object(sdk, "detect_npm_version", lambda npm_version=None, v=ver: (v, "mock")):
+                    nbmain.prepare_npm_env(["install", "native"])
+                got = {k.lower(): v for k, v in os.environ.items() if "nodedir" in k.lower()}
+                self.assertEqual(got, {n.lower(): str(d) for n in names})
 
 
 def _load_setup():
@@ -526,7 +662,7 @@ class InstalledPackageSdkTest(unittest.TestCase):
     def test_cli_nodedir_is_usable_by_node_gyp(self):
         d = Path(sdk.get_nodedir())
         self.assertTrue((d / "include" / "node" / "node.h").is_file())
-        self.assertEqual(sdk.npm_env(), {"npm_config_nodedir": str(d)})
+        self.assertEqual(sdk.npm_env(), {n: str(d) for n in sdk.nodedir_env_names()})
 
 
 if __name__ == "__main__":

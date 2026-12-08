@@ -2,17 +2,29 @@
 
     python -m nodebridge.sdk                       what / where the SDK is
     python -m nodebridge.sdk --print-nodedir       absolute path of the SDK directory
-    python -m nodebridge.sdk --env                 npm_config_nodedir=<dir>
+    python -m nodebridge.sdk --env                 the nodedir environment variable(s) for npm / node-gyp
     python -m nodebridge.sdk --env --shell powershell|cmd|bash     set-commands for that shell
+    python -m nodebridge.sdk --env [--npm-version X.Y.Z]           force the npm version the choice is based on
     python -m nodebridge.sdk --check               verify layout / node.lib target / staleness (exit 1 on problems)
 
     PowerShell:  python -m nodebridge.sdk --env --shell powershell | Invoke-Expression
     cmd.exe:     for /f "delims=" %i in ('python -m nodebridge.sdk --env --shell cmd') do %i
     bash:        eval "$(python -m nodebridge.sdk --env --shell bash)"
 
-With ``npm_config_nodedir`` set, every ``npm install`` / ``npm rebuild`` / ``node-gyp rebuild`` that compiles
-from source links ``<nodedir>\\Release\\node.lib``. In this SDK that file is a copy of **libnode.lib** (the
-import library of libnode.dll), never the import library of node.exe, so the addon imports libnode.dll and
+With the nodedir variable set, every ``npm install`` / ``npm rebuild`` / ``node-gyp rebuild`` that compiles
+from source links ``<nodedir>\\Release\\node.lib``.
+
+Which variable: node-gyp reads ``npm_config_nodedir`` and ``npm_package_config_node_gyp_nodedir`` (the latter
+wins). The ``npm_config_`` prefix was deprecated in npm 11 and npm >= 11 warns
+``Unknown env config "nodedir"`` about it; node-gyp versions bundled with npm < 11 only read ``npm_config_``.
+So the variable depends on the npm version (detect_npm_version(): override $NODEBRIDGE_NPM_VERSION, else the
+npm that nodebridge itself runs -- bundled / recorded / source-tree npm -- else ``npm`` on PATH):
+
+    npm >= 11            npm_package_config_node_gyp_nodedir
+    npm < 11             npm_config_nodedir
+    version unknown      both
+
+In this SDK that file is a copy of **libnode.lib** (the import library of libnode.dll), never the import library of node.exe, so the addon imports libnode.dll and
 loads in node.exe (shared build) *and* in python.exe.
 
 Layout (the same in the wheel that bundles a prebuilt libnode and in a build against a local source tree):
@@ -27,15 +39,18 @@ Source-tree builds produce the headers with the tree's own tools/install.py (``-
 (SDK_SOURCE = 'tree' | 'download') and the SHA-256 of Release/node.lib so a SDK that no longer matches the
 tree is reported as stale (reinstall nodebridge).
 
-Python API:  get_nodedir(), npm_env(), check(), info().
+Python API:  get_nodedir(), npm_env(nodedir=None, npm_version=None), detect_npm_version(), check(), info().
 This module only uses the standard library; setup.py also loads it by file path (for the same checks).
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import warnings
 from pathlib import Path
@@ -45,7 +60,11 @@ try:  # not available when setup.py loads this file by path, or in a plain sourc
 except ImportError:
     _rt = None
 
-NODEDIR_ENV = "npm_config_nodedir"
+NODEDIR_ENV = "npm_config_nodedir"                                  # npm < 11 (deprecated in npm 11)
+NODEDIR_ENV_NEW = "npm_package_config_node_gyp_nodedir"             # npm >= 11
+NPM_VERSION_ENV = "NODEBRIDGE_NPM_VERSION"                          # override for the npm version
+NPM_NEW_CONFIG_MAJOR = 11
+NPM_DETECT_TIMEOUT = 20                                             # seconds, for `node npm-cli.js -v` / `npm -v`
 SDK_DIRNAME = "node"
 LIBNODE_DLL = "libnode.dll"
 REQUIRED_HEADERS = ("node.h", "node_api.h", "node_version.h", "v8.h", "uv.h")
@@ -99,6 +118,128 @@ def libnode_lib_problem(path: str | Path) -> str | None:
             "it would not load in python.exe (a node.exe import library must never be used)")
 
 
+
+# ---------------------------------------------------------------------------
+# which nodedir variable: depends on the npm version
+# ---------------------------------------------------------------------------
+_VERSION_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+_npm_version_cache: dict[str, tuple] = {}
+
+
+def parse_npm_version(text: str | None) -> tuple[int, int, int] | None:
+    """(major, minor, patch) from '11.12.0', 'v10.9.2', '11.0.0-pre.1' ...; None if not a version."""
+    if not text:
+        return None
+    m = _VERSION_RE.match(str(text))
+    if not m:
+        return None
+    return tuple(int(x) if x is not None else 0 for x in m.groups())
+
+
+def _version_str(v: tuple[int, int, int]) -> str:
+    return ".".join(str(x) for x in v)
+
+
+def _package_json_version(npm_cli: Path) -> str | None:
+    """Version in the package.json of the npm package that contains npm-cli.js (<npm>/bin/npm-cli.js)."""
+    for d in (npm_cli.parent.parent, npm_cli.parent):
+        pj = d / "package.json"
+        try:
+            data = json.loads(pj.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("name") == "npm" and parse_npm_version(data.get("version")):
+            return str(data["version"])
+    return None
+
+
+def _run_version(cmd: list[str]) -> str | None:
+    """stdout of `cmd` (a version), or None. No shell; .cmd/.bat on Windows go through cmd.exe /d /c."""
+    if _is_win() and cmd[0].lower().endswith((".cmd", ".bat")):
+        comspec = os.environ.get("COMSPEC") or "cmd.exe"
+        cmd = [comspec, "/d", "/c", *cmd]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=NPM_DETECT_TIMEOUT,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = (r.stdout or "").strip().splitlines()
+    return out[-1].strip() if r.returncode == 0 and out else None
+
+
+def _nodebridge_npm() -> tuple[str | None, str] | None:
+    """(version, source) of the npm that `python -m nodebridge npm` runs, or None if there is none.
+
+    Same lookup as nodebridge.__main__.find_npm_cli (bundled SDK npm first, then recorded / tree npm)."""
+    try:
+        from .__main__ import find_node_exe, find_npm_cli
+    except Exception:  # noqa: BLE001 -- loaded by path from setup.py / plain checkout
+        return None
+    try:
+        cli = find_npm_cli("npm")
+    except Exception:  # noqa: BLE001
+        return None
+    if cli is None:
+        return None
+    v = _package_json_version(Path(cli))
+    if v:
+        return v, f"nodebridge npm ({cli})"
+    try:
+        exe = find_node_exe()
+    except Exception:  # noqa: BLE001
+        exe = None
+    node = str(exe) if exe else shutil.which("node")
+    if node:
+        v = _run_version([node, str(cli), "-v"])
+        if v and parse_npm_version(v):
+            return v, f"nodebridge npm ({cli})"
+    return None
+
+
+def _path_npm() -> tuple[str | None, str] | None:
+    """(version, source) of `npm` on PATH (Windows: npm.cmd), from `npm -v`, or None."""
+    npm = None
+    if _is_win():
+        npm = shutil.which("npm.cmd")
+    npm = npm or shutil.which("npm")
+    if not npm:
+        return None
+    v = _run_version([npm, "-v"])
+    if v and parse_npm_version(v):
+        return v, f"npm on PATH ({npm})"
+    return None
+
+
+def detect_npm_version(npm_version: str | None = None) -> tuple[str | None, str]:
+    """(npm version 'X.Y.Z' or None, where it came from).
+
+    Order: explicit `npm_version`, $NODEBRIDGE_NPM_VERSION, the npm that nodebridge itself runs
+    (find_npm_cli: bundled SDK npm, recorded / source-tree npm), `npm` on PATH. The automatic result is
+    cached for the process."""
+    for value, label in ((npm_version, "--npm-version / npm_version argument"),
+                         (os.environ.get(NPM_VERSION_ENV), f"${NPM_VERSION_ENV}")):
+        if value is not None and str(value).strip():
+            v = parse_npm_version(str(value))
+            return (_version_str(v) if v else None,
+                    label if v else f"{label}: {value!r} is not a version")
+    if "auto" not in _npm_version_cache:
+        _npm_version_cache["auto"] = _nodebridge_npm() or _path_npm() or (None, "not detected")
+    v, src = _npm_version_cache["auto"]
+    parsed = parse_npm_version(v)
+    return (_version_str(parsed) if parsed else None), src
+
+
+def nodedir_env_names(npm_version: str | None = None) -> tuple[str, ...]:
+    """Environment variable name(s) that pass nodedir to the node-gyp of this npm version.
+
+    npm >= 11: (npm_package_config_node_gyp_nodedir,); npm < 11: (npm_config_nodedir,);
+    unknown: both (npm_config_nodedir, npm_package_config_node_gyp_nodedir)."""
+    v = parse_npm_version(detect_npm_version(npm_version)[0])
+    if v is None:
+        return (NODEDIR_ENV, NODEDIR_ENV_NEW)
+    return (NODEDIR_ENV_NEW,) if v[0] >= NPM_NEW_CONFIG_MAJOR else (NODEDIR_ENV,)
+
+
 # ---------------------------------------------------------------------------
 # resolution
 # ---------------------------------------------------------------------------
@@ -116,11 +257,15 @@ def get_nodedir(*, warn: bool = True) -> str | None:
     return d
 
 
-def npm_env(nodedir: str | os.PathLike | None = None) -> dict[str, str]:
-    """{'npm_config_nodedir': <sdk dir>} to merge into the environment of npm / node-gyp subprocesses
-    ({} when there is no SDK)."""
+def npm_env(nodedir: str | os.PathLike | None = None, npm_version: str | None = None) -> dict[str, str]:
+    """Environment variables that point node-gyp at the SDK, to merge into the environment of npm /
+    node-gyp subprocesses ({} when there is no SDK).
+
+    The variable depends on the npm version (nodedir_env_names()): npm_package_config_node_gyp_nodedir for
+    npm >= 11, npm_config_nodedir for older npm, both when the version cannot be detected. npm_version
+    overrides the detection (else $NODEBRIDGE_NPM_VERSION, else automatic)."""
     d = str(nodedir) if nodedir else get_nodedir()
-    return {NODEDIR_ENV: d} if d else {}
+    return {name: d for name in nodedir_env_names(npm_version)} if d else {}
 
 
 def _is_package_sdk(nodedir: Path) -> bool:
@@ -199,6 +344,8 @@ def check(nodedir: str | os.PathLike | None = None) -> list[str]:
 def info() -> dict:
     """What nodebridge knows about its SDK (all JSON-serialisable)."""
     d = get_nodedir(warn=False)
+    ver, src = detect_npm_version()
+    names = nodedir_env_names()
     return {
         "nodedir": d,
         "package_sdk": str(_pkg_dir() / (_runtime("SDK_DIR") or SDK_DIRNAME)),
@@ -207,23 +354,34 @@ def info() -> dict:
         "tree": _runtime("SDK_TREE"),
         "tree_libnode_lib": _runtime("SDK_TREE_LIBNODE_LIB"),
         "node_lib_sha256": _runtime("SDK_NODE_LIB_SHA256"),
+        "npm_version": ver,
+        "npm_version_from": src,
+        "nodedir_env": ", ".join(names) + ("  (npm version unknown: both variables are emitted)"
+                                           if len(names) == 2 else ""),
     }
 
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
-def format_env(nodedir: str, shell: str | None = None) -> str:
-    """`npm_config_nodedir=<dir>` (shell=None) or a set-command for powershell / cmd / bash."""
+def format_env(nodedir: str, shell: str | None = None, names: tuple[str, ...] | list[str] | None = None) -> str:
+    """`<var>=<dir>` (shell=None) or a set-command for powershell / cmd / bash, one line per variable in
+    `names` (default: nodedir_env_names(), i.e. chosen from the npm version)."""
+    if names is None:
+        names = nodedir_env_names()
+    return "\n".join(_format_one(n, nodedir, shell) for n in names)
+
+
+def _format_one(name: str, nodedir: str, shell: str | None) -> str:
     if shell is None:
-        return f"{NODEDIR_ENV}={nodedir}"
+        return f"{name}={nodedir}"
     if shell == "powershell":
-        return f"$env:{NODEDIR_ENV} = '{nodedir.replace(chr(39), chr(39) * 2)}'"
+        return f"$env:{name} = '{nodedir.replace(chr(39), chr(39) * 2)}'"
     if shell == "cmd":
-        return f'set "{NODEDIR_ENV}={nodedir}"'
+        return f'set "{name}={nodedir}"'
     if shell == "bash":
         posix = nodedir.replace("\\", "/")
-        return f"export {NODEDIR_ENV}='{posix.replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
+        return f"export {name}='{posix.replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
     raise ValueError(f"unknown shell {shell!r}")
 
 
@@ -237,9 +395,14 @@ def _main(argv=None) -> int:
     ap.add_argument("--shell", choices=("powershell", "cmd", "bash"),
                     help="with --env: print a set-command for this shell instead of NAME=value")
     ap.add_argument("--nodedir", help="check this directory instead of the resolved SDK")
+    ap.add_argument("--npm-version", metavar="X.Y.Z",
+                    help=f"npm version to base the nodedir variable on (default: ${NPM_VERSION_ENV}, the npm "
+                         "nodebridge runs, npm on PATH)")
     a = ap.parse_args(argv)
     if a.shell and not a.env:
         ap.error("--shell is only valid with --env")
+    if a.npm_version is not None and parse_npm_version(a.npm_version) is None:
+        ap.error(f"--npm-version: {a.npm_version!r} is not a version like 11.12.0")
     if a.check:
         d = a.nodedir or get_nodedir(warn=False)
         problems = check(d) if d else check()
@@ -258,9 +421,16 @@ def _main(argv=None) -> int:
                   "prebuilt libnode, or set NODEBRIDGE_NODE_DIR)", file=sys.stderr)
             return 1
         d = str(Path(d).resolve())
-        print(d if a.print_nodedir else format_env(d, a.shell))
+        print(d if a.print_nodedir else format_env(d, a.shell, nodedir_env_names(a.npm_version)))
         return 0
-    for k, v in info().items():
+    data = info()
+    if a.npm_version is not None:
+        ver, src = detect_npm_version(a.npm_version)
+        names = nodedir_env_names(a.npm_version)
+        data.update(npm_version=ver, npm_version_from=src,
+                    nodedir_env=", ".join(names) + ("  (npm version unknown: both variables are emitted)"
+                                                    if len(names) == 2 else ""))
+    for k, v in data.items():
         print(f"{k}: {v}")
     return 0 if d else 1
 

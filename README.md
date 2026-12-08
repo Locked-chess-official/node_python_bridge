@@ -115,11 +115,10 @@ and makes `process.execPath` point at it. `nodebridge.node_exe()` returns the pa
 Windows wheels also bundle a small Node.js SDK in `nodebridge/node/`: the Node headers
 (`include/node/`), the import library (`Release/node.lib`) and npm/npx (`node_modules/npm/`).
 `python -m nodebridge npm install <pkg>` uses the bundled npm, and native addons are built by
-node-gyp against the bundled headers (npm may print a harmless `Unknown env config "nodedir"`
-warning). Helpers: `nodebridge.node_dir()`, `nodebridge.include_dir()`, `nodebridge.npm_path()`.
+node-gyp against the bundled headers. Helpers: `nodebridge.node_dir()`, `nodebridge.include_dir()`, `nodebridge.npm_path()`.
 
-`node_dir()` / `include_dir()` (and `npm_config_nodedir`, which `python -m nodebridge npm|npx` sets
-for node-gyp) follow the `node.exe` of `node_exe()`, so headers and executable come from the same
+`node_dir()` / `include_dir()` (and the nodedir environment variable, which `python -m nodebridge npm|npx`
+sets for node-gyp; see below for which variable) follow the `node.exe` of `node_exe()`, so headers and executable come from the same
 Node.js:
 
 1. `NODEBRIDGE_NODE_DIR` (explicit override): an SDK directory with `include/node/node.h`, or a
@@ -317,7 +316,7 @@ looks for.
 relies on the delay-load hook above. nodebridge avoids that: see the next section. `node_fwd.lib` is
 only used by nodebridge's `setup.py`; node-gyp and cmake-js never look for it.
 
-**Recommended: build every addon against nodebridge's SDK (`npm_config_nodedir`).** node-gyp links
+**Recommended: build every addon against nodebridge's SDK (nodedir environment variable).** node-gyp links
 `<nodedir>\$(Configuration)\node.lib` and nothing else. nodebridge ships a node-gyp SDK directory in
 the package, `nodebridge/node/`, with the same layout in both build modes:
 
@@ -340,7 +339,7 @@ nodebridge is rebuilt / reinstalled; `python -m nodebridge.sdk --check` reports 
 Point node-gyp at it, once per shell (or in the project's `.npmrc`: `nodedir=<printed path>`):
 
 ```powershell
-python -m nodebridge.sdk --env --shell powershell | Invoke-Expression    # $env:npm_config_nodedir = '...'
+python -m nodebridge.sdk --env --shell powershell | Invoke-Expression    # sets the nodedir variable
 npm rebuild <pkg>                                                         # or: npm install, node-gyp rebuild
 ```
 ```bat
@@ -353,18 +352,37 @@ eval "$(python -m nodebridge.sdk --env --shell bash)"
 | command | output |
 | --- | --- |
 | `python -m nodebridge.sdk --print-nodedir` | absolute SDK directory |
-| `python -m nodebridge.sdk --env [--shell powershell\|cmd\|bash]` | `npm_config_nodedir=<dir>`, or the set-command of that shell |
+| `python -m nodebridge.sdk --env [--shell powershell\|cmd\|bash] [--npm-version X.Y.Z]` | the nodedir variable(s) `=<dir>`, or the set-command of that shell |
+| `python -m nodebridge.sdk` | SDK location, detected npm version and the variable that is used |
 | `python -m nodebridge.sdk --check` | verifies headers (+ `common.gypi` / `config.gypi`), `Release\node.lib` -> `libnode.dll` and staleness; exit code 1 on problems |
 
-From Python: `nodebridge.sdk.get_nodedir()` (warns when the SDK is stale) and `nodebridge.sdk.npm_env()`
-(`{"npm_config_nodedir": ...}`, to merge into the environment of `subprocess` calls). `python -m
-nodebridge npm ...` already sets `npm_config_nodedir` to the same directory for you.
+From Python: `nodebridge.sdk.get_nodedir()` (warns when the SDK is stale) and
+`nodebridge.sdk.npm_env(nodedir=None, npm_version=None)` (a dict to merge into the environment of
+`subprocess` calls). `python -m nodebridge npm ...` already sets the same variable for you.
+
+**Which variable.** node-gyp reads `npm_config_nodedir` *and* `npm_package_config_node_gyp_nodedir` (the
+latter wins). The `npm_config_` prefix was deprecated in npm 11, and npm >= 11 prints
+`npm warn Unknown env config "nodedir". This will stop working in the next major version of npm.`;
+node-gyp versions bundled with npm < 11 only read `npm_config_`. nodebridge therefore picks the variable
+from the npm version:
+
+| npm version | variable |
+| --- | --- |
+| >= 11 | `npm_package_config_node_gyp_nodedir` |
+| < 11 | `npm_config_nodedir` |
+| unknown / not detectable | both |
+
+The npm version is detected in this order: `--npm-version X.Y.Z` (CLI) or `npm_env(npm_version=...)` (API),
+`$NODEBRIDGE_NPM_VERSION`, the npm that nodebridge itself runs (`python -m nodebridge npm`: the bundled SDK
+npm, else the recorded / source-tree npm, its `package.json` version), then `npm` on PATH (`npm -v`). The
+automatic result is cached for the process. `python -m nodebridge.sdk` shows the detected version, where it
+came from and the variable used.
 
 Addons compiled this way import `libnode.dll` directly, so they load in a shared-build `node.exe` and in
 `python.exe`, whatever node-gyp version compiled them and whether the delay-load hook is enabled.
 Verify with `dumpbin /imports foo.node`: it lists `libnode.dll` (not `node.exe`).
 
-Limits (`npm_config_nodedir` is only read by node-gyp):
+Limits (the nodedir variable is only read by node-gyp):
 
 * **Prebuilt binaries** (prebuild / prebuildify / node-pre-gyp) are not compiled at all: set
   `npm_config_build_from_source=true` (see below) so that they are built from source against the SDK.

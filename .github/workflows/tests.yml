@@ -34,8 +34,8 @@ jobs:
     name: lint (ruff, actionlint)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: "ruff check (config in pyproject.toml [tool.ruff]; errors only, no formatter enforced)"
@@ -64,15 +64,15 @@ jobs:
         # One full-API, version-specific module per interpreter (incl. free-threaded).
         python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.13t", "3.14t", "3.15", "3.15t"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: libnode-windows
           path: ${{ runner.temp }}/libnode
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - uses: actions/setup-node@v4                 # provides npm for the `python -m nodebridge npm` test
+      - uses: actions/setup-node@v7                 # provides npm for the `python -m nodebridge npm` test
         with:
           node-version: 24
       - name: Build in place (link mode)
@@ -127,7 +127,7 @@ jobs:
           apt-get install -y --no-install-recommends build-essential git ca-certificates curl libnode-dev
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build in place against the system libnode
         run: |
           set -eux
@@ -160,8 +160,8 @@ jobs:
       matrix:
         python: ["3.10", "3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - name: Install Homebrew node (ships libnode.dylib + headers)
@@ -198,11 +198,11 @@ jobs:
         # 3.15t: get_python_config.py -> abi3t defines + python3t.lib / libpython3.15t
         python: ["3.10", "3.14", "3.15t"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Build addon (node-gyp, Python Limited API)

@@ -61,8 +61,8 @@ jobs:
       NODEBRIDGE_BUNDLE_RUNTIME: "1"
       NODEBRIDGE_LIBNODE_ARCH: ${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
           architecture: ${{ matrix.arch }}
@@ -137,7 +137,7 @@ jobs:
       # (test/load_nodebridge.py prefers an importable install over src/), while tools/, setup.py and
       # test/ are exercised from the checkout. Windows-only compatibility tests (node.dll forwarder,
       # MSVC, VC runtime bundling, npm lifecycle with the bundled node.exe, zeromq) RUN here.
-      - uses: actions/setup-node@v4                 # npm for `npm install zeromq` below
+      - uses: actions/setup-node@v7                 # npm for `npm install zeromq` below
         if: matrix.arch != 'x86'
         with:
           node-version: 24
@@ -164,7 +164,7 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           & $py -m unittest discover -s test -v
           if ($LASTEXITCODE) { exit 1 }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheel-windows-${{ matrix.arch }}-${{ matrix.python }}
           path: dist/*
@@ -182,13 +182,13 @@ jobs:
         exclude:
           - { python: "3.10", arch: arm64 }     # no Windows ARM64 build of CPython 3.10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: wheel-windows-${{ matrix.arch }}-*
           merge-multiple: true
           path: ${{ runner.temp }}/wheels
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
           architecture: ${{ matrix.arch }}

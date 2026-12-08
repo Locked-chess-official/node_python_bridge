@@ -158,7 +158,8 @@ class SdkPathsTest(unittest.TestCase):
         os.environ["npm_package_config_node_gyp_nodedir"] = str(self.local)
         nbmain.prepare_npm_env(["install", "some-native-addon"])
         vals = {k.lower(): v for k, v in os.environ.items() if "nodedir" in k.lower()}
-        self.assertEqual(vals, {"npm_config_nodedir": str(self.bundled)})
+        from nodebridge import sdk as nbsdk
+        self.assertEqual(vals, {n.lower(): str(self.bundled) for n in nbsdk.nodedir_env_names()})
 
     def test_prepare_npm_env_respects_cli_nodedir(self):
         make_sdk(self.bundled)
@@ -179,7 +180,7 @@ class SdkPathsTest(unittest.TestCase):
     def nodedir_env(self):
         nbmain.prepare_npm_env(["install", "native-addon"])
         vals = {k.lower(): v for k, v in os.environ.items() if "nodedir" in k.lower()}
-        return vals.get("npm_config_nodedir")
+        return vals.get("npm_config_nodedir") or vals.get("npm_package_config_node_gyp_nodedir")
 
     @unittest.skipUnless(sys.platform == "win32", "Windows layout: node.exe tree -> SDK cache with Release\\node.lib copied from libnode.lib")
     def test_node_source_dir_tree_supplies_headers_and_nodedir(self):
