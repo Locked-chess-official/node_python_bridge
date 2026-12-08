@@ -136,19 +136,28 @@ class ShutdownTests(unittest.TestCase):
     def test_gil_is_released_while_draining(self):
         # A daemon thread keeps running while atexit drains a 600 ms timer: only possible
         # if the GIL is left during the event-loop spin.
+        # Python and JS must not append to the SAME file: on Windows the CRT emulates O_APPEND
+        # (seek to end, then write), so a concurrent 'py\n' can overwrite JS's 'js\n' (same
+        # length) and the marker silently disappears. The thread writes its own file; the timer
+        # records how many ticks it saw into MARK.
         p, lines, _ = self.run_py("""
             import threading, time
+            PYMARK = MARK + '.py'
+            ni.set('PYMARK', PYMARK)
             def spam():
                 while True:
-                    with open(MARK, 'a') as f:
+                    with open(PYMARK, 'a') as f:
                         f.write('py\\n')
                     time.sleep(0.03)
             threading.Thread(target=spam, daemon=True).start()
-            ni.run("setTimeout(()=>require('fs').appendFileSync(MARK,'js\\\\n'),600)")
+            ni.run("setTimeout(()=>{const fs=require('fs');"
+                   "const n=fs.existsSync(PYMARK)?fs.readFileSync(PYMARK,'utf8').split('\\\\n').filter(Boolean).length:0;"
+                   "fs.appendFileSync(MARK,'js '+n+'\\\\n')},600)")
         """)
         self.assertClean(p)
-        self.assertIn("js", lines, lines)
-        self.assertGreaterEqual(lines.index("js"), 5, lines)
+        self.assertEqual(len(lines), 2, lines)
+        self.assertEqual(lines[0], "js", lines)
+        self.assertGreaterEqual(int(lines[1]), 5, lines)
 
     def test_endless_interval_hits_timeout_atexit(self):
         p, lines, took = self.run_py("""
