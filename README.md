@@ -170,6 +170,33 @@ python -m build                      :: wheel that ships libnode.dll (+ nodebrid
 
 Set `NODEBRIDGE_BUNDLE_NODE_SDK=0` to bundle libnode.dll without the `nodebridge/node/` SDK.
 
+##### VC runtime (Windows bundled builds)
+
+With `NODEBRIDGE_BUNDLE_RUNTIME=1`, the build also copies the Visual C++ runtime DLLs that the bundled
+binaries import — the closure of `msvcp140*` / `vcruntime140*` imports of `libnode.dll`, the
+`nodebridge` extension and `node.exe` (plus the VC runtime DLLs they import themselves) — into
+`nodebridge/`, **under mangled names** (`msvcp140-<hash>.dll`, the same content-hash scheme as
+delvewheel). The import tables of `libnode.dll`, the extension, `node.exe` and the copied VC runtime
+DLLs are rewritten to the mangled names with delvewheel's `delvewheel._dll_utils.replace_needed`
+(delvewheel 1.x, a build requirement on Windows). `libnode.dll` itself keeps its name, so third-party
+native addons still import it by name.
+
+Because the file names are unique, Windows can never satisfy these imports with another
+`msvcp140.dll` (an old copy first on `PATH`, e.g. from a JDK, or one shipped by another package), and
+delvewheel in CI no longer vendors anything. The VC runtime DLLs are taken from the MSVC
+redistributable only, never from `PATH`:
+
+| variable | meaning |
+| --- | --- |
+| `NODEBRIDGE_VCRUNTIME_DIR` | CRT directory (`...\<arch>\Microsoft.VC14x.CRT`) or a parent of it; error if it has no CRT for the target architecture |
+| `VCToolsRedistDir` | set by the VS developer prompt; `<arch>\Microsoft.VC14x.CRT` is used |
+| (vswhere) | otherwise the newest `VC\Redist\MSVC\<ver>\<arch>\Microsoft.VC14x.CRT` of any installed Visual Studio |
+| `NODEBRIDGE_BUNDLE_VCRUNTIME=0` | do not bundle the VC runtime (the binaries keep their plain `msvcp140.dll` imports) |
+
+Without `NODEBRIDGE_BUNDLE_VCRUNTIME=0`, a bundled build fails if no redistributable is found. The
+target architecture is the same as for the prebuilt libnode (`NODEBRIDGE_LIBNODE_ARCH`, ...).
+The mangled file names are recorded as `VCRUNTIME_DLLS` in `_node_runtime.py` (names only, no paths).
+
 #### Prebuilt Windows libnode
 
 If `NODE_SOURCE_DIR` / `NODE_LIBRARY` are unset and no local source tree is found, `setup.py` /
@@ -265,4 +292,4 @@ Python or Node versions. A `.clangd` file is checked in, pointing at `compile_co
 | --- | --- |
 | `libnode.yml` | Windows reusable workflow: fetches prebuilt libnode (default tag **v26.14.0**; override via `prebuilt_url` / `prebuilt_repo` / `prebuilt_tag` inputs or the `NODEBRIDGE_LIBNODE_REPO` / `_TAG` repository variables), or builds from source when `use_prebuilt: false`; uploads a trimmed tree as the `libnode-windows` artifact. |
 | `tests.yml` | Tests both sides: `nodebridge` (compile + test suite + pip-install smoke test) on Windows, Linux and macOS (experimental), across Python 3.10–3.15 including free-threaded 3.13t/3.14t/3.15t; `pybridge` (`npm install` + `npm test` + C-extension smoke test) on all three platforms with Python 3.10/3.14/3.15t. |
-| `wheels.yml` | Builds Windows wheels only, one version-specific wheel per CPython (`cp310`–`cp314`, `cp313t`, `cp314t`, and 3.15/3.15t where the runner supports it) for each architecture: win_amd64, win32 (Node v22.23.5) and win_arm64 (CPython >= 3.11). The wheels bundle libnode.dll, the Node SDK (headers, node.lib, npm) and, when the libnode release has it, node.exe. A delvewheel repair step vendors other DLL dependencies while keeping `libnode.dll` unchanged. |
+| `wheels.yml` | Builds Windows wheels only, one version-specific wheel per CPython (`cp310`–`cp314`, `cp313t`, `cp314t`, and 3.15/3.15t where the runner supports it) for each architecture: win_amd64, win32 (Node v22.23.5) and win_arm64 (CPython >= 3.11). The wheels bundle libnode.dll, the Node SDK (headers, node.lib, npm) and, when the libnode release has it, node.exe. The VC runtime is bundled and mangled at build time, so the delvewheel repair step runs with `--ignore-existing --no-mangle-all` (nothing to vendor; `libnode.dll` unchanged). |

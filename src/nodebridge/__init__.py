@@ -48,8 +48,12 @@ def _env_dirs():
 
 
 def _recorded_dirs():
-    for d in getattr(_rt, "LIBNODE_DIRS", ()) if _rt is not None else ():
-        yield Path(d)
+    # Bundled wheels have libnode next to this file; never look at build-machine paths.
+    if _rt is None or getattr(_rt, "BUNDLED", False):
+        return
+    for d in getattr(_rt, "LIBNODE_DIRS", ()) or ():
+        if Path(d).is_dir():
+            yield Path(d)
 
 
 def _system_dirs():

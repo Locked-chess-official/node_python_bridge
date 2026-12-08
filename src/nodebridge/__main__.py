@@ -77,9 +77,9 @@ def find_npm_cli(tool: str = "npm") -> Path | None:
         add_pkg_dir(Path(explicit_sdk).expanduser() / "node_modules" / "npm")
     # 2. npm bundled in the wheel: nodebridge/node/node_modules/npm
     add_pkg_dir(_bundled_npm_dir())
-    # 3. fallbacks (build machine / local Node.js) -- reached only if 1. and 2. have no npm
-    rt = _runtime_info()
-    rec = getattr(rt, "NPM_DIR", None) if rt else None
+    # 3. fallbacks (build machine / local Node.js) -- reached only if 1. and 2. have no npm;
+    #    never a recorded path in bundled wheels
+    rec = _recorded("NPM_DIR")
     if rec:
         add_pkg_dir(rec)
     for var in ("NODE_SOURCE_DIR", "NODE_DIR"):
@@ -233,9 +233,36 @@ def _exe_name() -> str:
     return "node.exe" if _is_win() else "node"
 
 
+def _runtime_bundled() -> bool:
+    """True if libnode (and the Node SDK / node.exe) were copied into the package at build time."""
+    rt = _runtime_info()
+    return bool(getattr(rt, "BUNDLED", False)) if rt else False
+
+
+def _recorded(name: str):
+    """A build-time path recorded in _node_runtime.py (link/dev mode only).
+
+    Bundled wheels never use recorded paths: they resolve package-relative locations only
+    (nodebridge/libnode.dll, nodebridge/node.exe, nodebridge/node/...). Recorded paths that do
+    not exist on this machine (e.g. a CI build directory) are ignored as well.
+    """
+    rt = _runtime_info()
+    if rt is None or _runtime_bundled():
+        return None
+    v = getattr(rt, name, None)
+    if not v:
+        return None
+    if isinstance(v, (list, tuple)):
+        return [d for d in v if Path(d).exists()]
+    return v if Path(v).exists() else None
+
+
 def _node_env_kind() -> str:
-    """How the extension was built: 'custom' (a Node.js source tree), 'prebuilt' (the fetched
-    windows_node_build tree, Windows) or 'system' (system / Homebrew / distro libnode)."""
+    """How the extension was built: 'bundled' (copied into the package), 'custom' (a Node.js
+    source tree), 'prebuilt' (the fetched windows_node_build tree, Windows) or 'system'
+    (system / Homebrew / distro libnode)."""
+    if _runtime_bundled():
+        return "bundled"
     rt = _runtime_info()
     kind = getattr(rt, "NODE_ENV", None) if rt else None
     if kind:
@@ -302,8 +329,7 @@ def node_exe_source() -> tuple[Path | None, Path | None]:
     for var in ("NODE_SOURCE_DIR", "NODE_DIR"):
         if os.environ.get(var):
             cands += _tree_node_exes(Path(os.environ[var]).expanduser())
-    rt = _runtime_info()
-    rec = getattr(rt, "NODE_EXE", None) if rt else None
+    rec = _recorded("NODE_EXE")
     if rec:
         cands.append(Path(rec))
     if _is_win():

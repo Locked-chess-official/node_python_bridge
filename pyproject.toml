@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64", "wheel"]
+requires = ["setuptools>=64", "wheel", "delvewheel>=1.3,<2; sys_platform == 'win32'"]
 build-backend = "setuptools.build_meta"
 
 # Packages are declared in setup.py (packages=["nodebridge"],

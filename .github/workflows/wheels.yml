@@ -14,9 +14,12 @@
 # node.exe was added), it is bundled as nodebridge/node.exe next to libnode.dll and used by
 # `python -m nodebridge npm` for lifecycle scripts / node-gyp.
 #
-# delvewheel repair vendors external DLL dependencies of the extension. libnode.dll is already
-# in the wheel next to the extension, so --ignore-existing keeps it there and
-# --no-mangle libnode.dll guarantees its name is not changed.
+# The VC runtime DLLs imported by libnode.dll / node.exe / the extension (msvcp140*, vcruntime140*)
+# are copied at BUILD time from the MSVC redistributable (never from PATH) under mangled names
+# (msvcp140-<hash>.dll, delvewheel's scheme) into nodebridge/, and those binaries are patched to
+# import the mangled names (setup.py -> tools/vcruntime_bundle.py). So delvewheel must not vendor
+# or mangle anything: --ignore-existing + --no-mangle-all. delvewheel is a build requirement
+# (pyproject [build-system] requires) because its import-table rewrite is reused.
 name: wheels
 
 on:
@@ -53,14 +56,20 @@ jobs:
           python -m pip install --upgrade pip build delvewheel
           python -m build --outdir rawdist
           Get-ChildItem rawdist
-      - name: delvewheel repair (libnode.dll keeps its name and stays next to the extension)
+      - name: MSVC redistributable (source of the bundled mangled VC runtime)
+        shell: pwsh
+        run: |
+          echo "VCToolsRedistDir=$env:VCToolsRedistDir"
+          Get-ChildItem "$env:VCToolsRedistDir\${{ matrix.arch }}\Microsoft.VC*.CRT\*.dll" -ErrorAction SilentlyContinue |
+            Select-Object Name, @{n='FileVersion';e={$_.VersionInfo.FileVersion}} | Format-Table -AutoSize
+      - name: "delvewheel repair (no vendoring or mangling; VC runtime already bundled + mangled at build time)"
         shell: pwsh
         run: |
           $whl = @(Get-ChildItem rawdist\*.whl)
           if ($whl.Count -ne 1) { echo "expected one wheel in rawdist"; exit 1 }
           delvewheel show --ignore-existing $whl[0].FullName
           if ($LASTEXITCODE) { exit 1 }
-          delvewheel repair --ignore-existing --no-mangle libnode.dll -w repaired $whl[0].FullName
+          delvewheel repair --ignore-existing --no-mangle-all -w repaired $whl[0].FullName
           if ($LASTEXITCODE) { exit 1 }
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item repaired\*.whl dist\
@@ -77,7 +86,7 @@ jobs:
           $exeArgs = @()
           if (Get-ChildItem build\libnode-prebuilt\*\out\Release\node.exe -ErrorAction SilentlyContinue) { $exeArgs = @('--require-node-exe') }
           else { echo "::warning::the fetched libnode release has no node.exe; the wheel will not bundle nodebridge/node.exe" }
-          python .github/scripts/check_wheel.py dist libnode.dll "$tag-${{ matrix.arch == 'x64' && 'win_amd64' || matrix.arch == 'x86' && 'win32' || 'win_arm64' }}" --platform ${{ matrix.arch == 'x64' && 'win_amd64' || matrix.arch == 'x86' && 'win32' || 'win_arm64' }} --node-sdk @exeArgs
+          python .github/scripts/check_wheel.py dist libnode.dll "$tag-${{ matrix.arch == 'x64' && 'win_amd64' || matrix.arch == 'x86' && 'win32' || 'win_arm64' }}" --platform ${{ matrix.arch == 'x64' && 'win_amd64' || matrix.arch == 'x86' && 'win32' || 'win_arm64' }} --node-sdk --vcruntime @exeArgs
       - name: Smoke test in a fresh venv of the building Python (no NODE_SOURCE_DIR)
         shell: pwsh
         run: |
