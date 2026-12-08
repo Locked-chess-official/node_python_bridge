@@ -60,8 +60,50 @@ stderr); the event loop runs to completion and `beforeExit` fires. Node's `--opt
 (they cause an error exit with status 9).
 
 For `npm` / `npx`, the npm CLI shipped with the embedded Node is used; set `NODEBRIDGE_NPM_CLI` to
-override its location, and note that `NODE` is set to a `node` on `PATH` while npm runs so lifecycle
-scripts see a usable `process.execPath`.
+override its location.
+
+#### `node` for npm lifecycle scripts and node-gyp
+
+npm runs package scripts through the shell, and npm's `node-gyp.cmd` is `@node ...`, so the `node`
+on `PATH` is what lifecycle scripts and node-gyp start. `python -m nodebridge npm|npx` puts a real
+`node` executable from the same Node.js build first on `PATH`, sets `NODE` / `npm_node_execpath`,
+and makes `process.execPath` point at it. `nodebridge.node_exe()` returns the path.
+
+* Windows: `NODEBRIDGE_NODE_EXE`, then a configured local Node.js tree (`NODE_SOURCE_DIR` /
+  `NODE_DIR` → `out\Release\node.exe`), then the tree linked at build time, then the `node.exe`
+  bundled in the wheel (`nodebridge\node.exe`, next to `libnode.dll`). Each one needs `libnode.dll`
+  beside it. If there is none, `npm` / `npx` stop with an error. Wheels contain `node.exe` only
+  when built from a libnode release that has it.
+* Linux/macOS: if nodebridge was built against a custom Node.js source tree, that tree's
+  `out/Release/node` is used in the same way. If it was built against the system libnode
+  (distro package, Homebrew), `node`, `PATH` and `NODE` are left alone.
+
+Windows wheels also bundle a small Node.js SDK in `nodebridge/node/`: the Node headers
+(`include/node/`), the import library (`Release/node.lib`) and npm/npx (`node_modules/npm/`).
+`python -m nodebridge npm install <pkg>` uses the bundled npm, and native addons are built by
+node-gyp against the bundled headers (npm may print a harmless `Unknown env config "nodedir"`
+warning). Helpers: `nodebridge.node_dir()`, `nodebridge.include_dir()`, `nodebridge.npm_path()`.
+
+`node_dir()` / `include_dir()` (and `npm_config_nodedir`, which `python -m nodebridge npm|npx` sets
+for node-gyp) follow the `node.exe` of `node_exe()`, so headers and executable come from the same
+Node.js:
+
+1. `NODEBRIDGE_NODE_DIR` (explicit override): an SDK directory with `include/node/node.h`, or a
+   Node.js source tree.
+2. The custom Node.js source tree that `node_exe()` comes from: `NODE_SOURCE_DIR` / `NODE_DIR`, the
+   tree containing `NODEBRIDGE_NODE_EXE` (`<tree>\out\Release\node.exe`), or the custom tree linked
+   at build time. node-gyp cannot use a source tree as `--nodedir` on Windows directly (it links
+   `<nodedir>\Release\node.lib`, and the tree's `out\Release\node.lib` is the import library of
+   `node.exe`), so nodebridge generates a small SDK in the node-gyp layout in a cache directory
+   (`%LOCALAPPDATA%\nodebridge\node-sdk\`, `$XDG_CACHE_HOME/nodebridge/node-sdk/`, override
+   `NODEBRIDGE_SDK_CACHE`): `include/node/` (hard links to the tree's headers) and
+   `Release/node.lib` (hard link to the tree's `out\Release\libnode.lib`). The tree is not modified.
+3. The SDK bundled in the wheel (`nodebridge/node/`), also used when `node.exe` is the bundled one
+   (including executables from the fetched `build/libnode-prebuilt` tree).
+
+On Linux/macOS, builds against the system libnode never use step 2. A `--nodedir` on the npm command
+line is honoured. The npm CLI itself is still chosen by `NODEBRIDGE_NPM_CLI`, `NODEBRIDGE_NODE_DIR`,
+then the bundled npm.
 
 ### Notes and limitations
 
@@ -123,8 +165,10 @@ ignored — libnode is never bundled there.
 
 ```bat
 set NODEBRIDGE_BUNDLE_RUNTIME=1
-python -m build                      :: wheel that ships libnode.dll
+python -m build                      :: wheel that ships libnode.dll (+ nodebridge/node: headers, node.lib, npm)
 ```
+
+Set `NODEBRIDGE_BUNDLE_NODE_SDK=0` to bundle libnode.dll without the `nodebridge/node/` SDK.
 
 #### Prebuilt Windows libnode
 
@@ -143,7 +187,7 @@ unless `NODEBRIDGE_LIBNODE_SHA256` overrides it.
 | --- | --- |
 | `NODEBRIDGE_LIBNODE_URL` | archive URL (https / file://) or local path; disables repo/tag lookup |
 | `NODEBRIDGE_LIBNODE_REPO` | `owner/name`, default `Locked-chess-official/windows_node_build` |
-| `NODEBRIDGE_LIBNODE_TAG` | release tag (default **v26.14.0**; `latest` picks the newest completed release) |
+| `NODEBRIDGE_LIBNODE_TAG` | release tag (default **v26.14.0**, **v22.23.5** for x86; `latest` picks the newest completed release) |
 | `NODEBRIDGE_LIBNODE_ARCH` | `x64` / `arm64` / `x86`; auto-detected from the build environment |
 | `NODEBRIDGE_LIBNODE_ASSET` | asset name, default `libnode-win-<arch>.zip` |
 | `NODEBRIDGE_LIBNODE_SHA256` | override the checksum |
@@ -221,4 +265,4 @@ Python or Node versions. A `.clangd` file is checked in, pointing at `compile_co
 | --- | --- |
 | `libnode.yml` | Windows reusable workflow: fetches prebuilt libnode (default tag **v26.14.0**; override via `prebuilt_url` / `prebuilt_repo` / `prebuilt_tag` inputs or the `NODEBRIDGE_LIBNODE_REPO` / `_TAG` repository variables), or builds from source when `use_prebuilt: false`; uploads a trimmed tree as the `libnode-windows` artifact. |
 | `tests.yml` | Tests both sides: `nodebridge` (compile + test suite + pip-install smoke test) on Windows, Linux and macOS (experimental), across Python 3.10–3.15 including free-threaded 3.13t/3.14t/3.15t; `pybridge` (`npm install` + `npm test` + C-extension smoke test) on all three platforms with Python 3.10/3.14/3.15t. |
-| `wheels.yml` | Builds a version-specific wheel per CPython (`cp310`–`cp314`, `cp313t`, `cp314t`, and 3.15/3.15t where the runner supports it), checks tags/contents and smoke-tests each wheel in a fresh venv. |
+| `wheels.yml` | Builds Windows wheels only, one version-specific wheel per CPython (`cp310`–`cp314`, `cp313t`, `cp314t`, and 3.15/3.15t where the runner supports it) for each architecture: win_amd64, win32 (Node v22.23.5) and win_arm64 (CPython >= 3.11). The wheels bundle libnode.dll, the Node SDK (headers, node.lib, npm) and, when the libnode release has it, node.exe. A delvewheel repair step vendors other DLL dependencies while keeping `libnode.dll` unchanged. |

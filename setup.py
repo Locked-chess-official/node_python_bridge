@@ -21,6 +21,10 @@ How libnode is shipped depends on the platform:
       - 1 (set in CI / redistributable wheels): libnode.dll is copied into the
         package, the wheel is self-contained. (NODEBRIDGE_BUNDLE_LIBNODE=1 is an
         older alias.)
+      - node.exe of the same tree (windows_node_build releases with node.exe, or a
+        local `vcbuild ... dll` tree) is copied next to libnode.dll as
+        nodebridge/node.exe when bundling; in link mode its path is recorded
+        (NODE_EXE in _node_runtime.py). npm lifecycle scripts / node-gyp run it.
   * Linux/macOS: libnode is NEVER bundled (NODEBRIDGE_BUNDLE_RUNTIME is ignored).
     The extension links against the system's libnode (distro libnode-dev,
     Homebrew `node`, or a build pointed to by NODE_SOURCE_DIR / NODE_LIBRARY) and
@@ -28,6 +32,9 @@ How libnode is shipped depends on the platform:
     Node ABI and where it was found are recorded in _node_runtime.py to give a
     precise error when it is missing. A wheel built this way needs a libnode with
     the same SONAME (libnode.so.<NODE_MODULE_VERSION>) on the target machine.
+    NODE_ENV in _node_runtime.py records whether that was a custom source tree
+    ('custom': its out/Release/node is used for npm scripts) or the system
+    libnode ('system': node / PATH are never touched).
 
 Prebuilt Windows libnode: on Windows, if NODE_SOURCE_DIR / NODE_LIBRARY are unset
 and no local shared tree is found, setup.py automatically downloads a trimmed
@@ -46,6 +53,7 @@ NODE_PREFER_STATIC=1, NODEBRIDGE_DEBUG=1 (debug info).
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -107,6 +115,168 @@ def npm_dir(node) -> str | None:
         if (cand / "bin" / "npm-cli.js").exists():
             return str(cand)
     return None
+
+
+# ---------------------------------------------------------------------------
+# Bundled Node.js SDK (Windows redistributable wheels): nodebridge/node/
+#
+#   nodebridge/node/include/node/**        Node headers, same layout as node-vX.Y.Z-headers.tar.gz
+#                                          (without the OpenSSL headers, which the prebuilt lacks)
+#   nodebridge/node/Release/node.lib       import library of libnode.dll (node-gyp links
+#                                          it when --nodedir points at nodebridge/node)
+#   nodebridge/node/node_modules/npm/**    npm + npx CLI (without npm's tests / docs / man pages)
+#
+# The sources are the Node.js tree that was linked against (prebuilt trimmed tree or a local
+# source build). NODEBRIDGE_BUNDLE_NODE_SDK=0 disables it.
+# ---------------------------------------------------------------------------
+NODE_SDK_DIR = "node"
+NODE_SDK_ENV = "NODEBRIDGE_BUNDLE_NODE_SDK"
+_SDK_SRC_HEADERS = (
+    "node.h", "node_api.h", "js_native_api.h", "js_native_api_types.h", "node_api_types.h",
+    "node_buffer.h", "node_object_wrap.h", "node_version.h",
+)
+_SDK_NPM_SKIP = {"test", "tap-snapshots", "docs", "man", ".github"}
+_SDK_MARKER = ".nodebridge-node-sdk"
+
+
+def bundle_node_sdk() -> bool:
+    if os.environ.get(NODE_SDK_ENV, "").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    return bundle_runtime()
+
+
+def node_tree_root(node) -> Path | None:
+    """Root of the Node.js source tree (src/node.h) that `node` was found in."""
+    cands: list[Path] = []
+    for inc in node.include_dirs:
+        p = Path(inc).resolve()
+        cands += [p, p.parent, p.parent.parent, p.parent.parent.parent]
+    lib = Path(node.library).resolve()
+    cands += [lib.parent.parent.parent, lib.parent.parent]
+    for c in cands:
+        if (c / "src" / "node.h").is_file():
+            return c
+    return None
+
+
+PREBUILT_DIR = ROOT / "build" / "libnode-prebuilt"
+NODE_EXE_NAME = "node.exe" if IS_WIN else "node"
+
+
+def node_env_kind(node) -> tuple[str, Path | None]:
+    """('custom' | 'prebuilt' | 'system', tree root) of the Node.js nodebridge links against.
+
+    custom   : a Node.js source tree (NODE_SOURCE_DIR / NODE_DIR, ~/node*, NODE_LIBRARY inside a
+               tree; on Windows any NODE_LIBRARY)
+    prebuilt : the windows_node_build zip fetched into build/libnode-prebuilt (Windows)
+    system   : system / Homebrew / distro libnode (Linux/macOS). nodebridge then never
+               overrides node / PATH / NODE at run time.
+    """
+    root = node_tree_root(node)
+    if root is not None:
+        try:
+            root.resolve().relative_to(PREBUILT_DIR.resolve())
+            return "prebuilt", root
+        except ValueError:
+            return "custom", root
+    return ("custom" if IS_WIN else "system"), None
+
+
+def tree_node_exe(node, root: Path | None) -> Path | None:
+    """node(.exe) built together with libnode (same out/<config> directory), if any."""
+    cands = [Path(node.library).resolve().parent / NODE_EXE_NAME]
+    if root is not None:
+        cands += [root / "out" / b / NODE_EXE_NAME for b in ("Release", "Debug")]
+    for c in cands:
+        if c.is_file() and (not IS_WIN or (c.parent / "libnode.dll").is_file()):
+            return c.resolve()
+    return None
+
+
+def _copy_if_changed(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() and dst.stat().st_size == src.stat().st_size and \
+            int(dst.stat().st_mtime) >= int(src.stat().st_mtime):
+        return
+    shutil.copy2(src, dst)
+
+
+def _sdk_header_map(root: Path) -> list[tuple[Path, str]]:
+    """(source file, path under include/node) following Node's tools/install.py layout."""
+    out: list[tuple[Path, str]] = []
+    for name in ("config.gypi", "common.gypi"):
+        if (root / name).is_file():
+            out.append((root / name, name))
+    for name in _SDK_SRC_HEADERS:
+        if (root / "src" / name).is_file():
+            out.append((root / "src" / name, name))
+    for sub in ("deps/v8/include", "deps/uv/include"):
+        base = root / sub
+        if base.is_dir():
+            for p in sorted(base.rglob("*.h")):
+                out.append((p, p.relative_to(base).as_posix()))
+    for name in ("zconf.h", "zlib.h"):
+        if (root / "deps" / "zlib" / name).is_file():
+            out.append((root / "deps" / "zlib" / name, name))
+    return out
+
+
+def _sdk_npm_files(npm: Path) -> list[tuple[Path, str]]:
+    out: list[tuple[Path, str]] = []
+    for dirpath, dirnames, filenames in os.walk(npm):
+        d = Path(dirpath)
+        if d == npm:
+            dirnames[:] = [n for n in dirnames if n not in _SDK_NPM_SKIP]
+        for fn in filenames:
+            p = d / fn
+            out.append((p, p.relative_to(npm).as_posix()))
+    return out
+
+
+def _sdk_marker_path(dest_pkg: Path) -> Path:
+    key = hashlib.sha1(str(Path(dest_pkg).resolve()).encode("utf-8")).hexdigest()[:12]
+    return ROOT / "build" / f"{_SDK_MARKER}-{key}"
+
+def ship_node_sdk(dest_pkg: Path, node) -> Path | None:
+    """Create dest_pkg/node (headers + node.lib + npm). Returns the SDK dir or None."""
+    root = node_tree_root(node)
+    sdk = dest_pkg / NODE_SDK_DIR
+    if root is None:
+        print("[nodebridge] warning: cannot locate the Node.js tree; Node headers / npm not bundled")
+        return None
+    headers = _sdk_header_map(root)
+    npm = root / "deps" / "npm"
+    npm_files = _sdk_npm_files(npm) if (npm / "bin" / "npm-cli.js").is_file() else []
+    lib = Path(node.library)
+    if lib.suffix.lower() != ".lib":
+        alt = lib.parent / "libnode.lib"
+        lib = alt if alt.is_file() else lib
+    # cache marker lives OUTSIDE the package dir (never shipped in a wheel) and does not
+    # contain build-machine paths beyond the source tree root
+    stamp = f"{root}|{node.node_version}|{len(headers)}|{len(npm_files)}"
+    marker = _sdk_marker_path(dest_pkg)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    if sdk.is_dir() and marker.exists() and marker.read_text(encoding="utf-8") == stamp:
+        print(f"[nodebridge] Node SDK up to date: {sdk}")
+        return sdk
+    if sdk.exists():
+        shutil.rmtree(sdk)
+    inc = sdk / "include" / "node"
+    for src, rel in headers:
+        _copy_if_changed(src, inc / rel)
+    if lib.is_file() and lib.suffix.lower() == ".lib":
+        # node-gyp --nodedir uses <nodedir>/$(Configuration)/<release.name>.lib on Windows
+        # (Configuration = Release, release.name = node).
+        _copy_if_changed(lib, sdk / "Release" / "node.lib")
+    for src, rel in npm_files:
+        _copy_if_changed(src, sdk / "node_modules" / "npm" / rel)
+    marker.write_text(stamp, encoding="utf-8")
+    print(f"[nodebridge] bundled Node SDK in {sdk}: {len(headers)} headers, "
+          f"{'node.lib' if lib.is_file() else 'no node.lib'}, {len(npm_files)} npm files "
+          f"(from {root})")
+    if not npm_files:
+        print(f"[nodebridge] warning: {npm} not found; npm is not bundled")
+    return sdk
 
 
 def _module_glob_names(dest_dir: Path) -> list[Path]:
@@ -295,6 +465,32 @@ class NodeBuildExt(build_ext):
             if d not in link_dirs:
                 link_dirs.append(d)
 
+        # node.exe of the same build: lets npm lifecycle scripts / node-gyp run the same Node.js.
+        # Windows wheels: copied next to libnode.dll (nodebridge/node.exe), so the 90 MB DLL is
+        # not duplicated and the loader finds it beside the exe. Link mode: path recorded.
+        # Linux/macOS: recorded only for custom source trees (never for a system libnode).
+        env_kind, tree = node_env_kind(node)
+        exe_src = tree_node_exe(node, tree) if (IS_WIN or env_kind == "custom") else None
+        if node.kind != "shared" and IS_WIN:
+            exe_src = None
+        exe_dst = dest_dir / "node.exe"
+        bundled_exe = False
+        if IS_WIN:
+            if bundled and exe_src is not None:
+                if exe_dst.is_symlink():
+                    _remove(exe_dst)
+                _copy_if_changed(exe_src, exe_dst)
+                bundled_exe = True
+                print(f"[nodebridge] bundled node.exe: {exe_src} -> {exe_dst}")
+            elif exe_dst.exists() or exe_dst.is_symlink():
+                print(f"[nodebridge] removing stale {exe_dst}")
+                _remove(exe_dst)
+            if bundled and exe_src is None:
+                print("[nodebridge] note: the libnode tree has no node.exe (older windows_node_build "
+                      "release); the wheel has no nodebridge/node.exe and `python -m nodebridge npm` "
+                      "needs NODE_SOURCE_DIR / NODEBRIDGE_NODE_EXE")
+        recorded_exe = str(exe_src) if exe_src is not None and not bundled else None
+
         info = dest_dir / RUNTIME_INFO
         text = ("# Generated by setup.py -- do not edit.\n"
                 f"# {BUNDLE_ENV}={'1' if bundled else '0'} at build time (Windows only).\n"
@@ -305,9 +501,20 @@ class NodeBuildExt(build_ext):
                 f"LIBNODE_NAME = {libnode_name!r}   # file name the loader looks for\n"
                 "# directories that contain libnode when it is not bundled\n"
                 f"LIBNODE_DIRS = {link_dirs!r}\n"
-                f"NPM_DIR = {npm_dir(node)!r}   # deps/npm of the Node.js source tree, if any\n")
+                f"NPM_DIR = {npm_dir(node)!r}   # deps/npm of the Node.js source tree, if any\n"
+                "# custom = Node.js source tree, prebuilt = fetched windows_node_build zip,\n"
+                "# system = system/Homebrew/distro libnode (node / PATH are then never overridden)\n"
+                f"NODE_ENV = {env_kind!r}\n"
+                f"NODE_EXE = {recorded_exe!r}   # node executable of the linked tree (link mode)\n"
+                f"BUNDLED_NODE_EXE = {bundled_exe!r}   # nodebridge/node.exe shipped in the package\n")
         if not info.exists() or info.read_text(encoding="utf-8") != text:
             info.write_text(text, encoding="utf-8")
+
+        sdk = dest_dir / NODE_SDK_DIR
+        if bundle_node_sdk():
+            ship_node_sdk(dest_dir, node)
+        elif sdk.exists() and _sdk_marker_path(dest_dir).exists():
+            shutil.rmtree(sdk)          # NODEBRIDGE_BUNDLE_NODE_SDK=0
 
     def get_outputs(self):
         # let bdist_wheel / editable installs know about the generated file

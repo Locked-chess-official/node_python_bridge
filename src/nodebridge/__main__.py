@@ -10,12 +10,18 @@
 process.argv is [<python>, <absolute script path>, args...] and the exit status
 follows node: process.exit(n) / process.exitCode, 1 for an uncaught exception.
 Node options (--flags) are not supported. For `npm`/`npx` the npm CLI is looked
-up in $NODEBRIDGE_NPM_CLI, the path recorded at build time, $NODE_SOURCE_DIR/deps/npm and
-next to a `node`/`npm` found on PATH (see find_npm_cli()).
+up in $NODEBRIDGE_NPM_CLI, $NODEBRIDGE_NODE_DIR/node_modules/npm, the npm bundled in the
+wheel (nodebridge/node/node_modules/npm), the path recorded at build time,
+$NODE_SOURCE_DIR/deps/npm and next to a `node`/`npm` found on PATH (see find_npm_cli()).
+When the bundled Node SDK exists, only the two NODEBRIDGE_* overrides come before it, so a
+local Node.js / npm is never picked up silently.
+
+npm lifecycle scripts and node-gyp run a real ``node`` executable (see find_node_exe()).
 """
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -29,7 +35,7 @@ usage: python -m nodebridge [-e CODE | -p CODE | -v | -h] [script.js | -] [args 
   -e, --eval     evaluate CODE            -p, --print   evaluate CODE and print the result
   -v, --version  print the Node.js version
   npm, npx       run the npm / npx CLI inside the embedded Node.js
-                 (npm is found via $NODEBRIDGE_NPM_CLI, $NODE_SOURCE_DIR/deps/npm or a `node` on PATH)
+                 (bundled npm first; override with $NODEBRIDGE_NPM_CLI or $NODEBRIDGE_NODE_DIR)
 """
 
 
@@ -45,6 +51,11 @@ def _is_npm_cli(p: Path, name: str) -> bool:
     return p.is_file() and p.name.startswith(name)
 
 
+def _bundled_npm_dir() -> Path:
+    """nodebridge/node/node_modules/npm inside this package (present in bundled wheels)."""
+    return Path(__file__).resolve().parent / "node" / "node_modules" / "npm"
+
+
 def find_npm_cli(tool: str = "npm") -> Path | None:
     """Locate npm-cli.js (tool='npm') or npx-cli.js (tool='npx')."""
     script = f"{tool}-cli.js"
@@ -53,6 +64,7 @@ def find_npm_cli(tool: str = "npm") -> Path | None:
     def add_pkg_dir(d):  # <...>/node_modules/npm  or  <...>/deps/npm
         cands.append(Path(d) / "bin" / script)
 
+    # 1. explicit overrides: $NODEBRIDGE_NPM_CLI, then $NODEBRIDGE_NODE_DIR
     env = os.environ.get("NODEBRIDGE_NPM_CLI")
     if env:
         p = Path(env)
@@ -60,6 +72,12 @@ def find_npm_cli(tool: str = "npm") -> Path | None:
             add_pkg_dir(p if (p / "bin").is_dir() else p / "node_modules" / "npm")
         else:
             cands.append(p.with_name(script) if p.name.startswith(("npm-cli", "npx-cli")) else p)
+    explicit_sdk = os.environ.get("NODEBRIDGE_NODE_DIR")
+    if explicit_sdk:
+        add_pkg_dir(Path(explicit_sdk).expanduser() / "node_modules" / "npm")
+    # 2. npm bundled in the wheel: nodebridge/node/node_modules/npm
+    add_pkg_dir(_bundled_npm_dir())
+    # 3. fallbacks (build machine / local Node.js) -- reached only if 1. and 2. have no npm
     rt = _runtime_info()
     rec = getattr(rt, "NPM_DIR", None) if rt else None
     if rec:
@@ -84,12 +102,8 @@ def find_npm_cli(tool: str = "npm") -> Path | None:
     return None
 
 
-def _real_node_exe() -> str | None:
-    return shutil.which("node") or shutil.which("nodejs")
-
-
 def _run(argv_after_exe: list[str], code: str, *, filename: str | None = None,
-         print_result: bool = False) -> int:
+         print_result: bool = False, prelude: str | None = None) -> int:
     import nodebridge
     from nodebridge import JSError, NodeInterpreter
 
@@ -97,6 +111,8 @@ def _run(argv_after_exe: list[str], code: str, *, filename: str | None = None,
     try:
         js = NodeInterpreter(cwd=os.getcwd(), argv=argv_after_exe)
         try:
+            if prelude:
+                js.run(prelude, filename="[nodebridge prelude]")
             result = js.run(code, filename=filename, await_result=True)
             if print_result:
                 if isinstance(result, nodebridge.NodeObject):
@@ -132,7 +148,7 @@ def _run(argv_after_exe: list[str], code: str, *, filename: str | None = None,
                 pass
 
 
-def run_file(path: str, args: list[str]) -> int:
+def run_file(path: str, args: list[str], *, prelude: str | None = None) -> int:
     p = Path(path)
     if not p.is_absolute():
         p = Path(os.getcwd()) / p
@@ -151,7 +167,11 @@ def run_file(path: str, args: list[str]) -> int:
     resolved = Path(os.path.normpath(resolved))
     # Module.runMain() runs process.argv[1] with node's own entry-point logic
     # (CJS/ESM detection, require.main === module).
-    return _run([str(resolved), *args], "require('module').runMain()", filename="[nodebridge main]")
+    return _run([str(resolved), *args], "require('module').runMain()", filename="[nodebridge main]",
+                prelude=prelude)
+
+
+_NODEDIR_ENV_RE = re.compile(r"^(npm_config_nodedir|npm_package_config_node_gyp_nodedir)$", re.I)
 
 
 def run_npm(tool: str, args: list[str]) -> int:
@@ -161,11 +181,193 @@ def run_npm(tool: str, args: list[str]) -> int:
               "package directory), set NODE_SOURCE_DIR to a Node.js source tree (deps/npm), or put a Node.js "
               "installation (node + npm) on PATH.", file=sys.stderr)
         return 127
-    node_exe = _real_node_exe()
-    if node_exe and "NODE" not in os.environ:
-        # npm hands $NODE to lifecycle scripts; process.execPath here is python.
-        os.environ["NODE"] = node_exe
-    return run_file(str(cli), args)
+    if _is_win() and find_node_exe() is None:
+        print(f"nodebridge: no node.exe found for npm lifecycle scripts / node-gyp.\n"
+              f"{_node_exe_hint()}", file=sys.stderr)
+        return 127
+    exe = prepare_npm_env(args)
+    prelude = None
+    if exe is not None:
+        # npm sets NODE / npm_node_execpath for lifecycle scripts from process.execPath and
+        # resolves process.argv[0] with `which`; both are python here. Report node instead.
+        import json
+        lit = json.dumps(str(exe))
+        prelude = f"process.argv[0] = {lit}; process.execPath = {lit};"
+    return run_file(str(cli), args, prelude=prelude)
+
+
+def _has_nodedir_arg(args: list[str]) -> bool:
+    return any(a == "--nodedir" or a.startswith("--nodedir=") for a in args)
+
+
+def _npm_nodedir() -> str | None:
+    """SDK directory node-gyp should compile native addons against, or None.
+
+    Same as node_dir(): $NODEBRIDGE_NODE_DIR, else the generated SDK of the custom Node.js tree
+    that node_exe() comes from ($NODE_SOURCE_DIR / $NODE_DIR / build-time custom tree), else the
+    SDK bundled in the wheel (nodebridge/node/). An ambient npm_config_nodedir is not used.
+    """
+    from . import node_dir
+    return node_dir()
+
+
+def _prepend_path(directory: str) -> None:
+    """Put *directory* first on PATH (every case variant of the variable on Windows)."""
+    keys = [k for k in os.environ if k.upper() == "PATH"] or ["PATH"]
+    parts: list[str] = []
+    for k in keys:
+        for d in os.environ.get(k, "").split(os.pathsep):
+            if d and os.path.normcase(d.rstrip("\\/")) != os.path.normcase(directory.rstrip("\\/")) \
+                    and d not in parts:
+                parts.append(d)
+    value = os.pathsep.join([directory, *parts])
+    for k in keys:
+        os.environ[k] = value
+
+
+def _is_win() -> bool:
+    return sys.platform == "win32"
+
+
+def _exe_name() -> str:
+    return "node.exe" if _is_win() else "node"
+
+
+def _node_env_kind() -> str:
+    """How the extension was built: 'custom' (a Node.js source tree), 'prebuilt' (the fetched
+    windows_node_build tree, Windows) or 'system' (system / Homebrew / distro libnode)."""
+    rt = _runtime_info()
+    kind = getattr(rt, "NODE_ENV", None) if rt else None
+    if kind:
+        return kind
+    return "prebuilt" if _is_win() else "system"
+
+
+def _usable_node_exe(p: Path) -> Path | None:
+    """p if it is a node executable whose libnode sits beside it (shared build) or a
+    self-contained executable (Unix static build; libnode found through rpath)."""
+    if not p.is_file():
+        return None
+    if _is_win() and not (p.parent / "libnode.dll").is_file():
+        return None
+    return p.resolve()
+
+
+def _bundled_node_exe() -> Path:
+    """nodebridge/node.exe shipped in Windows wheels (next to nodebridge/libnode.dll)."""
+    return Path(__file__).resolve().parent / "node.exe"
+
+
+def _tree_node_exes(root: Path):
+    for build in ("Release", "Debug"):
+        yield Path(root) / "out" / build / _exe_name()
+
+
+def _tree_of_exe(exe: Path) -> Path | None:
+    """<tree> if exe is <tree>/out/Release|Debug/node(.exe) and <tree> is a Node.js source tree."""
+    out = exe.parent
+    if out.name in ("Release", "Debug") and out.parent.name == "out":
+        tree = out.parent.parent
+        if (tree / "src" / "node.h").is_file():
+            return tree
+    return None
+
+
+def _is_prebuilt_tree(tree: Path) -> bool:
+    return "libnode-prebuilt" in {part.lower() for part in tree.parts}
+
+
+def node_exe_source() -> tuple[Path | None, Path | None]:
+    """(node executable, custom Node.js source tree it comes from).
+
+    Windows:
+      1. $NODEBRIDGE_NODE_EXE (a node.exe with libnode.dll beside it)
+      2. the configured local Node.js tree: $NODE_SOURCE_DIR / $NODE_DIR -> out/Release/node.exe
+      3. the tree the extension was linked against at build time (_node_runtime.NODE_EXE)
+      4. node.exe bundled in the wheel (nodebridge/node.exe, next to nodebridge/libnode.dll)
+    The tree is returned for 1-3 when the executable lies in <tree>/out/<config> of a Node.js
+    source tree. An executable inside the fetched build/libnode-prebuilt tree (the release the
+    wheel bundles) counts as the bundled one: no tree, so the bundled SDK is used.
+    Linux/macOS: only when the extension was built against a custom Node.js tree
+      (_node_runtime.NODE_ENV == 'custom'); the same order 1-3 applies (``node``). With a
+      system / Homebrew / distro libnode this returns (None, None) and nothing is overridden.
+    A node on PATH is never used.
+    """
+    if not _is_win() and _node_env_kind() != "custom":
+        return None, None
+    cands: list[Path] = []
+    env = os.environ.get("NODEBRIDGE_NODE_EXE")
+    if env:
+        cands.append(Path(env).expanduser())
+    for var in ("NODE_SOURCE_DIR", "NODE_DIR"):
+        if os.environ.get(var):
+            cands += _tree_node_exes(Path(os.environ[var]).expanduser())
+    rt = _runtime_info()
+    rec = getattr(rt, "NODE_EXE", None) if rt else None
+    if rec:
+        cands.append(Path(rec))
+    if _is_win():
+        cands.append(_bundled_node_exe())
+    for c in cands:
+        hit = _usable_node_exe(c)
+        if hit:
+            tree = _tree_of_exe(hit)
+            if tree is not None and _is_prebuilt_tree(tree):
+                tree = None
+            return hit, tree
+    return None, None
+
+
+def find_node_exe() -> Path | None:
+    """The real ``node`` executable npm lifecycle scripts and node-gyp should run, or None
+    (see node_exe_source())."""
+    return node_exe_source()[0]
+
+
+def _node_exe_hint() -> str:
+    return ("Use a wheel built from a windows_node_build release that contains node.exe "
+            "(bundled as nodebridge/node.exe), point NODE_SOURCE_DIR at a Node.js tree built with "
+            "`vcbuild.bat release <arch> dll` (out/Release/node.exe + libnode.dll), or set "
+            "NODEBRIDGE_NODE_EXE to a node.exe that has libnode.dll beside it.")
+
+
+def prepare_npm_env(args: list[str]) -> Path | None:
+    """Make npm's lifecycle scripts / node-gyp use the same Node.js as nodebridge.
+
+    1. node executable (find_node_exe()): its directory is put first on PATH and NODE /
+       npm_node_execpath are set to it, so ``node`` in lifecycle scripts and npm's
+       ``node-gyp.cmd`` (``@node "%npm_config_node_gyp%" %*``) run it instead of a node on
+       PATH. npm itself overwrites NODE from process.execPath; run_npm() also rewrites
+       process.execPath / process.argv[0] to it before npm starts. When find_node_exe()
+       is None (Linux/macOS built against the system libnode) PATH / NODE are left alone.
+    2. nodedir: see below.
+    Returns the node executable, or None.
+
+    Node SDK: point node-gyp (run by npm for native addons) at the Node SDK of node_dir().
+
+    When an SDK is selected ($NODEBRIDGE_NODE_DIR or the bundled nodebridge/node/), every
+    ambient npm_config_nodedir / npm_package_config_node_gyp_nodedir is removed and
+    npm_config_nodedir is set to that SDK. node-gyp applies these environment variables after
+    parsing its command line, so an ambient value would otherwise win over the bundled SDK.
+    Exception: if the npm command line itself contains --nodedir, the variables are only
+    removed, so that explicit argument is honoured.
+    (npm prints a harmless `Unknown env config "nodedir"` warning for npm_config_nodedir.)
+    Without an SDK nothing is changed.
+    """
+    exe = find_node_exe()
+    if exe is not None:
+        _prepend_path(str(exe.parent))
+        os.environ["NODE"] = str(exe)
+        os.environ["npm_node_execpath"] = str(exe)
+    sdk = _npm_nodedir()
+    if sdk is None:
+        return exe
+    for key in list(os.environ):
+        if _NODEDIR_ENV_RE.match(key):
+            del os.environ[key]
+    if not _has_nodedir_arg(args):
+        os.environ["npm_config_nodedir"] = sdk
+    return exe
 
 
 def main(argv: list[str] | None = None) -> int:

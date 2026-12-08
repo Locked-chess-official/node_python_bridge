@@ -159,4 +159,202 @@ except ImportError as _e:
     else:
         raise _help(_e) from _e
 
-__all__ = ["NodeInterpreter", "NodeObject", "JSError", "run_js", "node_version", "NODE_VERSION"]
+
+def _is_node_sdk(d: Path) -> bool:
+    """True if d has the node-gyp --nodedir layout (<d>/include/node/node.h)."""
+    return (d / "include" / "node" / "node.h").is_file()
+
+
+def _explicit_node_dir() -> Path | None:
+    """$NODEBRIDGE_NODE_DIR: the explicit override above every other source."""
+    v = os.environ.get("NODEBRIDGE_NODE_DIR")
+    if v:
+        p = Path(v).expanduser()
+        if _is_node_sdk(p):
+            return p.resolve()
+        if (p / "src" / "node.h").is_file():      # a Node.js source tree: use its generated SDK
+            return tree_sdk_dir(p)
+    return None
+
+
+def _bundled_node_dir() -> Path | None:
+    """nodebridge/node/ shipped inside the wheel, if present."""
+    sdk = _here / "node"
+    return sdk if _is_node_sdk(sdk) else None
+
+
+# ---------------------------------------------------------------------------
+# SDK for a custom Node.js source tree
+#
+# node-gyp --nodedir <d> looks for headers in <d>/include/node and <d>/src (+ deps/v8/include,
+# deps/uv/include, ...), and on Windows links <d>/$(Configuration)/node.lib. A source tree has its
+# headers (src/, deps/) and <tree>/out/Release/libnode.lib, but no <tree>/Release/node.lib, and
+# <tree>/out/Release/node.lib is the import library of node.exe, not of libnode.dll. So a small
+# SDK in the node-gyp layout is generated in a cache directory:
+#     <cache>/include/node/**   hard link (else copy) of the tree's public headers
+#     <cache>/Release/node.lib  hard link (else copy) of <tree>/out/Release/libnode.lib (Windows)
+#     <cache>/Debug/node.lib    same for a Debug build, if present
+# The tree itself is never modified.
+# ---------------------------------------------------------------------------
+_SDK_SRC_HEADERS = (
+    "node.h", "node_api.h", "js_native_api.h", "js_native_api_types.h", "node_api_types.h",
+    "node_buffer.h", "node_object_wrap.h", "node_version.h",
+)
+
+
+def _sdk_cache_root() -> Path:
+    v = os.environ.get("NODEBRIDGE_SDK_CACHE")
+    if v:
+        return Path(v).expanduser()
+    if _IS_WIN:
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    else:
+        base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "nodebridge" / "node-sdk"
+
+
+def _tree_sdk_files(tree: Path) -> list[tuple[Path, str]]:
+    """(source file, path inside the SDK) in the node-gyp nodedir layout."""
+    out: list[tuple[Path, str]] = []
+    inc = "include/node/"
+    for name in ("config.gypi", "common.gypi"):
+        if (tree / name).is_file():
+            out.append((tree / name, inc + name))
+    for name in _SDK_SRC_HEADERS:
+        if (tree / "src" / name).is_file():
+            out.append((tree / "src" / name, inc + name))
+    for sub in ("deps/v8/include", "deps/uv/include"):
+        base = tree / sub
+        if base.is_dir():
+            for f in sorted(base.rglob("*.h")):
+                if f.is_file():
+                    out.append((f, inc + f.relative_to(base).as_posix()))
+    for name in ("zconf.h", "zlib.h"):
+        if (tree / "deps" / "zlib" / name).is_file():
+            out.append((tree / "deps" / "zlib" / name, inc + name))
+    if _IS_WIN:
+        for build in ("Release", "Debug"):
+            lib = tree / "out" / build / "libnode.lib"
+            if lib.is_file():
+                out.append((lib, f"{build}/node.lib"))
+    return out
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dst)
+        return
+    except OSError:
+        pass
+    import shutil
+    shutil.copy2(src, dst)
+
+
+def tree_sdk_dir(tree: str | Path) -> Path | None:
+    """node-gyp nodedir for a Node.js source tree (generated in the cache), or None."""
+    import hashlib
+    import shutil
+    tree = Path(tree).resolve()
+    if not (tree / "src" / "node.h").is_file():
+        return None
+    files = _tree_sdk_files(tree)
+    if not files:
+        return None
+    key = hashlib.sha1(os.path.normcase(str(tree)).encode("utf-8")).hexdigest()[:10]
+    root = _sdk_cache_root()
+    sdk = root / f"{tree.name}-{key}"
+    stamp = "\n".join([str(tree)] + [
+        f"{rel}|{src.stat().st_size}|{src.stat().st_mtime_ns}" for src, rel in files])
+    stamp_file = root / f"{tree.name}-{key}.stamp"     # outside the SDK: not seen by node-gyp
+    try:
+        if sdk.is_dir() and stamp_file.is_file() and \
+                stamp_file.read_text(encoding="utf-8") == stamp:
+            return sdk
+        root.mkdir(parents=True, exist_ok=True)
+        tmp = root / f".{tree.name}-{key}.{os.getpid()}.tmp"
+        shutil.rmtree(tmp, ignore_errors=True)
+        for src, rel in files:
+            _link_or_copy(src, tmp / rel)
+        if sdk.exists():
+            shutil.rmtree(sdk, ignore_errors=True)
+        try:
+            os.replace(tmp, sdk)
+        except OSError:
+            if not sdk.is_dir():
+                raise
+            shutil.rmtree(tmp, ignore_errors=True)   # another process finished first
+        stamp_file.write_text(stamp, encoding="utf-8")
+    except OSError:
+        return None
+    return sdk if _is_node_sdk(sdk) else None
+
+
+def node_dir() -> str | None:
+    """Directory of the Node.js headers / import library used by node-gyp (--nodedir).
+
+    Layout (node-gyp nodedir):
+      <node_dir>/include/node/      Node headers
+      <node_dir>/Release/node.lib   import library of libnode.dll (Windows)
+    nodebridge/node/ in Windows wheels additionally has node_modules/npm/ (npm / npx CLI).
+
+    Resolution order (the headers always match the node.exe of node_exe()):
+      1. $NODEBRIDGE_NODE_DIR (explicit override): an SDK directory with include/node/node.h, or a
+         Node.js source tree (src/node.h), which is turned into a generated SDK like 2.
+      2. the custom Node.js source tree that node_exe() comes from ($NODE_SOURCE_DIR /
+         $NODE_DIR, the tree of $NODEBRIDGE_NODE_EXE, or the custom tree linked at build time):
+         a generated SDK for that tree in the cache (%LOCALAPPDATA% / $XDG_CACHE_HOME,
+         override $NODEBRIDGE_SDK_CACHE)
+      3. the SDK bundled in this package (nodebridge/node/)
+    Linux/macOS builds against the system libnode never use 2. A node on PATH is never used.
+    None if there is no SDK.
+    """
+    d = _explicit_node_dir()
+    if d is None:
+        from .__main__ import node_exe_source
+        _, tree = node_exe_source()
+        if tree is not None:
+            d = tree_sdk_dir(tree)
+    if d is None:
+        d = _bundled_node_dir()
+    return str(d) if d else None
+
+
+def include_dir() -> str | None:
+    """Node headers directory (<node_dir>/include/node) of node_dir(), or None."""
+    d = node_dir()
+    return str(Path(d) / "include" / "node") if d else None
+
+
+def npm_path() -> str | None:
+    """Path of the npm CLI (npm-cli.js) used by `python -m nodebridge npm`, or None.
+
+    Same resolution order as `python -m nodebridge npm` (see nodebridge.__main__.find_npm_cli):
+    $NODEBRIDGE_NPM_CLI, $NODEBRIDGE_NODE_DIR/node_modules/npm, the bundled
+    nodebridge/node/node_modules/npm, then (only if nothing is bundled) the npm recorded at
+    build time, $NODE_SOURCE_DIR / $NODE_DIR and an npm / node on PATH.
+    """
+    from .__main__ import find_npm_cli
+    p = find_npm_cli("npm")
+    return str(p) if p else None
+
+
+def node_exe() -> str | None:
+    """Path of the real ``node`` executable npm lifecycle scripts / node-gyp run, or None.
+
+    Windows: $NODEBRIDGE_NODE_EXE, then the configured local Node.js tree ($NODE_SOURCE_DIR /
+    $NODE_DIR -> out/Release/node.exe), then the source tree linked at build time, then the
+    node.exe bundled in the wheel (nodebridge/node.exe, next to libnode.dll). Each candidate
+    needs libnode.dll beside it.
+    Linux/macOS: only for builds against a custom Node.js source tree (same order, ``node``);
+    None for builds against the system / Homebrew / distro libnode. PATH is never searched.
+    node_dir() / include_dir() use the headers of the tree this executable comes from
+    ($NODEBRIDGE_NODE_EXE pairs with the tree that contains it, <tree>/out/<config>/node.exe).
+    """
+    from .__main__ import find_node_exe
+    p = find_node_exe()
+    return str(p) if p else None
+
+
+__all__ = ["NodeInterpreter", "NodeObject", "JSError", "run_js", "node_version", "NODE_VERSION",
+           "node_dir", "include_dir", "npm_path", "node_exe"]

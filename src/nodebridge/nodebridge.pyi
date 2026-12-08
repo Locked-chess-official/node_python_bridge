@@ -52,3 +52,15 @@ class NodeInterpreter:
 
 def run_js(code: str) -> dict[str, JSValue]: ...
 def node_version() -> str: ...
+
+def node_dir() -> str | None:
+    """node-gyp nodedir: $NODEBRIDGE_NODE_DIR, else generated SDK of the custom tree node_exe()
+    comes from (NODE_SOURCE_DIR / NODE_DIR / build-time custom tree), else bundled nodebridge/node/."""
+def include_dir() -> str | None:
+    """<node_dir()>/include/node, or None."""
+def npm_path() -> str | None:
+    """npm-cli.js: $NODEBRIDGE_NPM_CLI, $NODEBRIDGE_NODE_DIR, bundled npm, then fallbacks."""
+def node_exe() -> str | None:
+    """Real node executable for npm scripts / node-gyp: local tree, then bundled (Windows);
+    custom-tree builds only on Linux/macOS; never PATH. None if there is none."""
+

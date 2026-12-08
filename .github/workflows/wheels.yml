@@ -1,15 +1,22 @@
-# Build wheels of `nodebridge` (Python -> Node.js).
+# Build Windows wheels of `nodebridge` (Python -> Node.js).
 #
 # Full CPython API: one version-specific wheel per interpreter
-# (cp310, cp311, …, cp314t, plus 3.15 / 3.15t where the runner has them).
-# The `resolve-*` jobs put all wheels of a platform into ONE find-links directory and
-# check that pip installs the matching tag for that Python.
-# * Windows: Node.js has no official DLL, so the wheels BUNDLE libnode.dll
-#   (NODEBRIDGE_BUNDLE_RUNTIME=1) taken from libnode.yml (prebuilt download or source build).
-# * Linux/macOS: libnode is NOT bundled. The wheels link against the system libnode
-#   (Debian libnode-dev / Homebrew node) and need a libnode with the same ABI
-#   (libnode.so.<NODE_MODULE_VERSION>) on the target machine: `pip install nodebridge` from the
-#   sdist is the portable route there; these wheels are for matching systems.
+# (cp310, cp311, ..., cp314t, plus 3.15 / 3.15t where the runner has them)
+# and per Windows architecture: win_amd64 (x64), win32 (x86), win_arm64 (arm64).
+# CPython 3.10 has no Windows ARM64 build, so that combination is excluded.
+#
+# The wheels BUNDLE libnode.dll (NODEBRIDGE_BUNDLE_RUNTIME=1) and a Node.js SDK directory
+# `nodebridge/node/` (headers in include/node, Release/node.lib, npm + npx), all taken from the
+# prebuilt libnode releases of Locked-chess-official/windows_node_build. setup.py downloads
+# the right archive itself; NODEBRIDGE_LIBNODE_ARCH selects the architecture:
+#   x64 / arm64 -> v26.14.0,   x86 -> v22.23.5 (x86 is only published for Node.js <= 22).
+# When the release zip contains out/Release/node.exe (windows_node_build releases made after
+# node.exe was added), it is bundled as nodebridge/node.exe next to libnode.dll and used by
+# `python -m nodebridge npm` for lifecycle scripts / node-gyp.
+#
+# delvewheel repair vendors external DLL dependencies of the extension. libnode.dll is already
+# in the wheel next to the extension, so --ignore-existing keeps it there and
+# --no-mangle libnode.dll guarantees its name is not changed.
 name: wheels
 
 on:
@@ -20,238 +27,121 @@ on:
   workflow_dispatch:
 
 jobs:
-  libnode:
-    uses: ./.github/workflows/libnode.yml
-    with:
-      node_ref: v24.11.1
-      prebuilt_repo: ${{ vars.NODEBRIDGE_LIBNODE_REPO || 'Locked-chess-official/windows_node_build' }}
-      prebuilt_tag: ${{ vars.NODEBRIDGE_LIBNODE_TAG || 'v26.14.0' }}
-
   windows:
-    name: windows py${{ matrix.python }}
-    needs: libnode
-    runs-on: windows-2022
+    name: windows ${{ matrix.arch }} py${{ matrix.python }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-2022' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { python: "3.10",  tag: "cp310-cp310" }
-          - { python: "3.11",  tag: "cp311-cp311" }
-          - { python: "3.12",  tag: "cp312-cp312" }
-          - { python: "3.13",  tag: "cp313-cp313" }
-          - { python: "3.14",  tag: "cp314-cp314" }
-          - { python: "3.13t", tag: "cp313-cp313t" }
-          - { python: "3.14t", tag: "cp314-cp314t" }
-          - { python: "3.15",  tag: "cp315-cp315" }
-          - { python: "3.15t", tag: "cp315-cp315t" }
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.13t", "3.14t", "3.15", "3.15t"]
+        arch: [x64, x86, arm64]
+        exclude:
+          - { python: "3.10", arch: arm64 }     # no Windows ARM64 build of CPython 3.10
     env:
       NODEBRIDGE_BUNDLE_RUNTIME: "1"
+      NODEBRIDGE_LIBNODE_ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: libnode-windows
-          path: ${{ runner.temp }}/libnode
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - name: Build wheel (sdist -> wheel)
+          architecture: ${{ matrix.arch }}
+      - name: Build wheel + sdist (setup.py fetches the prebuilt libnode for ${{ matrix.arch }})
         shell: pwsh
-        env:
-          NODE_SOURCE_DIR: ${{ runner.temp }}/libnode
         run: |
-          python -c "import sys; print(sys.version)"
-          python -m pip install --upgrade pip build
-          python -m build --outdir dist
-      - name: Check tag and contents (libnode.dll bundled)
+          python -c "import sys, sysconfig; print(sys.version); print(sysconfig.get_platform())"
+          python -m pip install --upgrade pip build delvewheel
+          python -m build --outdir rawdist
+          Get-ChildItem rawdist
+      - name: delvewheel repair (libnode.dll keeps its name and stays next to the extension)
         shell: pwsh
-        run: python .github/scripts/check_wheel.py dist libnode.dll ${{ matrix.tag }}
+        run: |
+          $whl = @(Get-ChildItem rawdist\*.whl)
+          if ($whl.Count -ne 1) { echo "expected one wheel in rawdist"; exit 1 }
+          delvewheel show --ignore-existing $whl[0].FullName
+          if ($LASTEXITCODE) { exit 1 }
+          delvewheel repair --ignore-existing --no-mangle libnode.dll -w repaired $whl[0].FullName
+          if ($LASTEXITCODE) { exit 1 }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item repaired\*.whl dist\
+          Copy-Item rawdist\*.tar.gz dist\        # sdist, unchanged
+          Get-ChildItem dist
+      - name: Check tag and contents (libnode.dll bundled unrenamed, headers + npm bundled)
+        shell: pwsh
+        run: |
+          $v = "${{ matrix.python }}"
+          $free = $v.EndsWith("t")
+          $nodot = $v.TrimEnd("t").Replace(".", "")
+          $tag = "cp$nodot-cp$nodot" + $(if ($free) { "t" } else { "" })
+          # libnode releases with out/Release/node.exe must end up as nodebridge/node.exe
+          $exeArgs = @()
+          if (Get-ChildItem build\libnode-prebuilt\*\out\Release\node.exe -ErrorAction SilentlyContinue) { $exeArgs = @('--require-node-exe') }
+          else { echo "::warning::the fetched libnode release has no node.exe; the wheel will not bundle nodebridge/node.exe" }
+          python .github/scripts/check_wheel.py dist libnode.dll "$tag-${{ matrix.arch == 'x64' && 'win_amd64' || matrix.arch == 'x86' && 'win32' || 'win_arm64' }}" --platform ${{ matrix.arch == 'x64' && 'win_amd64' || matrix.arch == 'x86' && 'win32' || 'win_arm64' }} --node-sdk @exeArgs
       - name: Smoke test in a fresh venv of the building Python (no NODE_SOURCE_DIR)
         shell: pwsh
         run: |
           python -m venv "$env:RUNNER_TEMP\venv-smoke"
-          & "$env:RUNNER_TEMP\venv-smoke\Scripts\python.exe" -m pip install (Get-ChildItem dist\*.whl).FullName
-          Push-Location $env:RUNNER_TEMP
-          & "$env:RUNNER_TEMP\venv-smoke\Scripts\python.exe" "$env:GITHUB_WORKSPACE\.github\scripts\smoke.py"
+          $py = "$env:RUNNER_TEMP\venv-smoke\Scripts\python.exe"
+          & $py -m pip install (Get-ChildItem dist\*.whl).FullName
           if ($LASTEXITCODE) { exit 1 }
+          Push-Location $env:RUNNER_TEMP
+          & $py "$env:GITHUB_WORKSPACE\.github\scripts\smoke.py"
+          if ($LASTEXITCODE) { exit 1 }
+          & $py -c "import nodebridge; print('node_dir:', nodebridge.node_dir()); print('include_dir:', nodebridge.include_dir()); print('npm_path:', nodebridge.npm_path()); print('node_exe:', nodebridge.node_exe())"
+          if ($LASTEXITCODE) { exit 1 }
+          $nodeExe = & $py -c "import nodebridge; print(nodebridge.node_exe() or '')"
+          if ($nodeExe) {
+            & $nodeExe -p "process.version + ' ' + process.arch"
+            if ($LASTEXITCODE) { exit 1 }
+            & $py -m nodebridge npm --version
+            if ($LASTEXITCODE) { exit 1 }
+          } else {
+            echo "::warning::no bundled node.exe (libnode release without node.exe): skipping the npm check"
+          }
       - uses: actions/upload-artifact@v4
         with:
-          name: wheel-windows-x64-${{ matrix.python }}
-          path: dist/*.whl
+          name: wheel-windows-${{ matrix.arch }}-${{ matrix.python }}
+          path: dist/*
+          retention-days: 14
 
   resolve-windows:
-    name: windows pip resolution (py${{ matrix.python }} -> ${{ matrix.tag }})
+    name: windows ${{ matrix.arch }} pip resolution (py${{ matrix.python }})
     needs: windows
-    runs-on: windows-2022
+    runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-2022' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { python: "3.10",  tag: "cp310-cp310" }
-          - { python: "3.11",  tag: "cp311-cp311" }
-          - { python: "3.12",  tag: "cp312-cp312" }
-          - { python: "3.13",  tag: "cp313-cp313" }
-          - { python: "3.14",  tag: "cp314-cp314" }
-          - { python: "3.13t", tag: "cp313-cp313t" }
-          - { python: "3.14t", tag: "cp314-cp314t" }
-          - { python: "3.15",  tag: "cp315-cp315" }
-          - { python: "3.15t", tag: "cp315-cp315t" }
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.13t", "3.14t", "3.15", "3.15t"]
+        arch: [x64, x86, arm64]
+        exclude:
+          - { python: "3.10", arch: arm64 }     # no Windows ARM64 build of CPython 3.10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: wheel-windows-x64-*
+          pattern: wheel-windows-${{ matrix.arch }}-*
           merge-multiple: true
           path: ${{ runner.temp }}/wheels
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - name: pip install --no-index --find-links (all wheels present) + smoke
+          architecture: ${{ matrix.arch }}
+      - name: pip install --no-index --find-links (all wheels of this arch present) + smoke
         shell: pwsh
         run: |
           Get-ChildItem "$env:RUNNER_TEMP\wheels" | Select-Object Name
           python -m venv "$env:RUNNER_TEMP\venv"
-          & "$env:RUNNER_TEMP\venv\Scripts\python.exe" -m pip install --no-index --find-links "$env:RUNNER_TEMP\wheels" nodebridge
+          $py = "$env:RUNNER_TEMP\venv\Scripts\python.exe"
+          & $py -m pip install --no-index --find-links "$env:RUNNER_TEMP\wheels" nodebridge
+          if ($LASTEXITCODE) { exit 1 }
+          $v = "${{ matrix.python }}"
+          $free = $v.EndsWith("t")
+          $nodot = $v.TrimEnd("t").Replace(".", "")
+          $expect = "cp$nodot-cp$nodot" + $(if ($free) { "t" } else { "" }) + "-${{ matrix.arch == 'x64' && 'win_amd64' || matrix.arch == 'x86' && 'win32' || 'win_arm64' }}"
           $tag = Get-ChildItem "$env:RUNNER_TEMP\venv\Lib\site-packages\nodebridge-*.dist-info\WHEEL" | Get-Content | Select-String "^Tag"
           echo $tag
-          if (-not ($tag -match "${{ matrix.tag }}")) { echo "expected tag ${{ matrix.tag }}"; exit 1 }
+          if (-not ($tag -match [regex]::Escape($expect))) { echo "expected tag $expect"; exit 1 }
           Push-Location $env:RUNNER_TEMP
-          & "$env:RUNNER_TEMP\venv\Scripts\python.exe" "$env:GITHUB_WORKSPACE\.github\scripts\smoke.py"
+          & $py "$env:GITHUB_WORKSPACE\.github\scripts\smoke.py"
           if ($LASTEXITCODE) { exit 1 }
-
-  linux:
-    name: linux py${{ matrix.python }}
-    runs-on: ubuntu-24.04
-    container: debian:trixie                       # libnode-dev = Node.js 20.19 -> libnode.so.115
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { python: "3.10",  tag: "cp310-cp310" }
-          - { python: "3.11",  tag: "cp311-cp311" }
-          - { python: "3.12",  tag: "cp312-cp312" }
-          - { python: "3.13",  tag: "cp313-cp313" }
-          - { python: "3.14",  tag: "cp314-cp314" }
-          - { python: "3.13t", tag: "cp313-cp313t" }
-          - { python: "3.14t", tag: "cp314-cp314t" }
-          - { python: "3.15",  tag: "cp315-cp315" }
-          - { python: "3.15t", tag: "cp315-cp315t" }
-    steps:
-      - name: Install toolchain + libnode + uv
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends build-essential git ca-certificates curl patchelf \
-            libnode-dev
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - uses: actions/checkout@v4
-      - name: Build wheel (sdist -> wheel), libnode linked, not bundled
-        run: |
-          set -eux
-          export PATH="$HOME/.local/bin:$PATH"
-          uv python install "${{ matrix.python }}"
-          uv venv -p "${{ matrix.python }}" /tmp/venv
-          uv pip install -p /tmp/venv/bin/python pip build auditwheel
-          /tmp/venv/bin/python -m build --outdir rawdist
-      - name: auditwheel repair (manylinux tag; libnode is a system dependency, not grafted)
-        run: |
-          set -eux
-          /tmp/venv/bin/auditwheel show rawdist/*.whl
-          /tmp/venv/bin/auditwheel repair --exclude 'libnode.so.*' -w dist rawdist/*.whl
-          cp rawdist/*.tar.gz dist/ || true
-          mkdir -p wheelonly && cp dist/*.whl wheelonly/
-          /tmp/venv/bin/python .github/scripts/check_wheel.py wheelonly none ${{ matrix.tag }}
-      - name: Smoke test (fresh venv, system libnode)
-        run: |
-          set -eux
-          export PATH="$HOME/.local/bin:$PATH"
-          uv venv -p "${{ matrix.python }}" /tmp/venv-test
-          uv pip install -p /tmp/venv-test/bin/python wheelonly/*.whl
-          (cd /tmp && /tmp/venv-test/bin/python "$GITHUB_WORKSPACE/.github/scripts/smoke.py")
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wheel-linux-x86_64-libnode115-${{ matrix.python }}
-          path: |
-            wheelonly/*.whl
-
-  resolve-linux:
-    name: linux pip resolution (py${{ matrix.python }} -> ${{ matrix.tag }})
-    needs: linux
-    runs-on: ubuntu-24.04
-    container: debian:trixie
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { python: "3.10",  tag: "cp310-cp310" }
-          - { python: "3.11",  tag: "cp311-cp311" }
-          - { python: "3.12",  tag: "cp312-cp312" }
-          - { python: "3.13",  tag: "cp313-cp313" }
-          - { python: "3.14",  tag: "cp314-cp314" }
-          - { python: "3.13t", tag: "cp313-cp313t" }
-          - { python: "3.14t", tag: "cp314-cp314t" }
-          - { python: "3.15",  tag: "cp315-cp315" }
-          - { python: "3.15t", tag: "cp315-cp315t" }
-    steps:
-      - name: Install libnode + uv
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl libnode115
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: wheel-linux-x86_64-libnode115-*
-          merge-multiple: true
-          path: wheels
-      - name: pip install --no-index --find-links (all wheels present) + smoke
-        run: |
-          set -eux
-          export PATH="$HOME/.local/bin:$PATH"
-          ls wheels
-          uv python install "${{ matrix.python }}"
-          uv venv -p "${{ matrix.python }}" /tmp/venv
-          uv pip install -p /tmp/venv/bin/python pip
-          /tmp/venv/bin/python -m pip install --no-index --find-links wheels nodebridge
-          cat /tmp/venv/lib/python*/site-packages/nodebridge-*.dist-info/WHEEL | grep '^Tag'
-          cat /tmp/venv/lib/python*/site-packages/nodebridge-*.dist-info/WHEEL | grep '^Tag' | grep -q "${{ matrix.tag }}"
-          (cd /tmp && /tmp/venv/bin/python "$GITHUB_WORKSPACE/.github/scripts/smoke.py")
-
-  macos:
-    name: macos py${{ matrix.python }}
-    runs-on: macos-15
-    continue-on-error: true                        # experimental: untested on a real Mac so far
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { python: "3.10",  tag: "cp310-cp310" }
-          - { python: "3.12",  tag: "cp312-cp312" }
-          - { python: "3.14",  tag: "cp314-cp314" }
-          - { python: "3.14t", tag: "cp314-cp314t" }
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "15.0"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-      - name: Install Homebrew node (ships libnode.dylib + headers)
-        run: brew install node
-      - name: Build wheel (sdist -> wheel), libnode linked, not bundled
-        run: |
-          set -eux
-          python -m pip install --upgrade pip build
-          python -m build --outdir dist
-          python .github/scripts/check_wheel.py dist none ${{ matrix.tag }}
-      - name: Smoke test (system libnode)
-        run: |
-          set -eux
-          python -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/python" -m pip install dist/*.whl
-          (cd "$RUNNER_TEMP" && "$RUNNER_TEMP/venv/bin/python" "$GITHUB_WORKSPACE/.github/scripts/smoke.py")
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wheel-macos-arm64-${{ matrix.python }}
-          path: dist/*.whl

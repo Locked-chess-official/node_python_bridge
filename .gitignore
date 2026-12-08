@@ -24,3 +24,5 @@ src/nodebridge/_node_runtime.py
 compile_commands.json
 .cache/
 .clangd
+src/nodebridge/node/
+src/nodebridge/node.exe

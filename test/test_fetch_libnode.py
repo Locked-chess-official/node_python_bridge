@@ -117,6 +117,21 @@ class TestResolveUrl(unittest.TestCase):
             self.assertIn("x86", str(e.exception))
             self.assertIn("22", str(e.exception))
 
+    def test_x86_default_tag_is_v22(self):
+        with EnvGuard(NODEBRIDGE_LIBNODE_URL=None, NODEBRIDGE_LIBNODE_REPO=None,
+                      NODEBRIDGE_LIBNODE_TAG=None, NODEBRIDGE_LIBNODE_ASSET=None,
+                      NODEBRIDGE_LIBNODE_ARCH="x86"):
+            self.assertEqual(
+                fl.resolve_url(),
+                "https://github.com/Locked-chess-official/windows_node_build/"
+                "releases/download/v22.23.5/libnode-win-x86.zip",
+            )
+
+    def test_explicit_v22_tag_for_x86(self):
+        with EnvGuard(NODEBRIDGE_LIBNODE_URL=None, NODEBRIDGE_LIBNODE_REPO=None,
+                      NODEBRIDGE_LIBNODE_TAG="v22.23.5", NODEBRIDGE_LIBNODE_ASSET=None,
+                      NODEBRIDGE_LIBNODE_ARCH="x86"):
+            self.assertTrue(fl.resolve_url().endswith("/v22.23.5/libnode-win-x86.zip"))
     def test_explicit_url_wins(self):
         with EnvGuard(NODEBRIDGE_LIBNODE_URL="https://example.com/a.zip",
                       NODEBRIDGE_LIBNODE_TAG="v1.0.0"):

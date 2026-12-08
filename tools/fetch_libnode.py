@@ -14,7 +14,8 @@ Environment / CLI:
     NODEBRIDGE_LIBNODE_URL      URL (https://, file://) or local path of a .zip / .tar.gz
     NODEBRIDGE_LIBNODE_REPO     "owner/name" (default: Locked-chess-official/windows_node_build)
     NODEBRIDGE_LIBNODE_TAG      release tag: v26.14.0 or 26.14.0 (default: the pinned
-                                DEFAULT_TAG). Use "latest" to pick the newest finished release.
+                                DEFAULT_TAG, or DEFAULT_X86_TAG for x86). Use "latest" to pick
+                                the newest finished release that has the requested asset.
     NODEBRIDGE_LIBNODE_ARCH     x64 | x86 | arm64 (default: this Python / cross-compile target)
     NODEBRIDGE_LIBNODE_ASSET    asset name (default: libnode-win-<arch>.zip)
     NODEBRIDGE_LIBNODE_SHA256   optional; overrides the published sidecar
@@ -54,7 +55,11 @@ ARCHES = ("x64", "x86", "arm64")
 DEFAULT_REPO = "Locked-chess-official/windows_node_build"
 # Pinned known-good release (x64 + arm64 published and checksum-verified).
 # Override with NODEBRIDGE_LIBNODE_TAG or --tag; "latest" uses the GitHub API.
+# x86 has its own pin (DEFAULT_X86_TAG) because v26 has no x86 assets.
 DEFAULT_TAG = "v26.14.0"
+# x86 (32-bit) libnode is only published for Node.js <= 22: newest v22.x release that has it.
+# Used when no tag is given explicitly (NODEBRIDGE_LIBNODE_TAG / --tag) and the arch is x86.
+DEFAULT_X86_TAG = "v22.23.5"
 DEFAULT_ASSET = "libnode-win-{arch}.zip"
 MARKER = ".nodebridge-source"
 _X86_MAX_MAJOR = 22
@@ -123,6 +128,11 @@ def _arch_from_plat(plat: str) -> str:
     if plat in ("win32", "win-x86", "win-32") or plat.endswith("-x86") or plat.endswith("-win32"):
         return "x86"
     return "x64"
+
+
+def default_tag(arch: str | None = None) -> str:
+    """Pinned release tag for `arch` when no tag is requested: v22.23.5 for x86, v26.14.0 otherwise."""
+    return DEFAULT_X86_TAG if (arch or target_arch()) == "x86" else DEFAULT_TAG
 
 
 def default_asset(arch: str | None = None) -> str:
@@ -272,9 +282,9 @@ def resolve_url(url: str | None = None, repo: str | None = None, tag: str | None
     if url:
         return url
     repo = (repo or os.environ.get("NODEBRIDGE_LIBNODE_REPO") or DEFAULT_REPO).strip()
-    tag = normalize_tag(tag or os.environ.get("NODEBRIDGE_LIBNODE_TAG") or DEFAULT_TAG)
-    asset = asset or os.environ.get("NODEBRIDGE_LIBNODE_ASSET") or default_asset()
     arch = target_arch()
+    tag = normalize_tag(tag or os.environ.get("NODEBRIDGE_LIBNODE_TAG") or default_tag(arch))
+    asset = asset or os.environ.get("NODEBRIDGE_LIBNODE_ASSET") or default_asset(arch)
     if tag == "latest":
         tag = latest_tag_with_asset(repo, asset)
     major = tag_major(tag)
