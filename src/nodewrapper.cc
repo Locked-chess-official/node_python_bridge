@@ -62,6 +62,42 @@ node::MultiIsolatePlatform* EnsureNodeProcess(std::string* error) {
 }
 
 // ---------------------------------------------------------------------------
+// Host thread-state hooks (see nodewrapper.h)
+// ---------------------------------------------------------------------------
+namespace {
+std::atomic<void* (*)(void*)> g_host_leave{nullptr};
+std::atomic<void (*)(void*, void*)> g_host_enter{nullptr};
+
+// Leaves the host thread state for the lifetime of the object (if requested and possible).
+// Only V8 / libuv / Node.js work may happen while it is alive -- except through the host's
+// own re-entry protocol (e.g. pybridge attaching via nodebridge_owner).
+class HostUnlock {
+ public:
+  HostUnlock(void* ctx, bool want) : ctx_(ctx) {
+    void* (*leave)(void*) = g_host_leave.load(std::memory_order_acquire);
+    enter_ = g_host_enter.load(std::memory_order_acquire);
+    if (!want || !ctx_ || !leave || !enter_) return;
+    token_ = leave(ctx_);  // nullptr: nothing to release
+  }
+  ~HostUnlock() {
+    if (token_) enter_(ctx_, token_);
+  }
+  HostUnlock(const HostUnlock&) = delete;
+  HostUnlock& operator=(const HostUnlock&) = delete;
+
+ private:
+  void* ctx_;
+  void (*enter_)(void*, void*) = nullptr;
+  void* token_ = nullptr;
+};
+}  // namespace
+
+void SetHostThreadHooks(void* (*leave)(void*), void (*enter)(void*, void*)) {
+  g_host_enter.store(enter, std::memory_order_release);
+  g_host_leave.store(leave, std::memory_order_release);
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 namespace {
@@ -154,6 +190,7 @@ std::unique_ptr<NodeInstance> NodeInstance::Create(const std::string& base_dir,
 
   std::unique_ptr<NodeInstance> inst(new NodeInstance());
   inst->setup_ = std::move(setup);
+  inst->platform_ = platform;
   inst->isolate_ = inst->setup_->isolate();
   inst->env_ = inst->setup_->env();
 
@@ -333,6 +370,19 @@ void NodeInstance::Close() {
 
 Local<Context> NodeInstance::context() const { return setup_->context(); }
 
+bool NodeInstance::DefineHiddenPointer(const char* key, void* data) {
+  if (!setup_) return false;
+  Scope scope(this);
+  TryCatch tc(isolate_);
+  Local<v8::Symbol> sym = v8::Symbol::For(isolate_, Str(key));
+  // A BigInt, not a v8::External: Node-API wraps the data of its own externals
+  // (napi_get_value_external cannot read a plain v8::External).
+  Local<v8::BigInt> ptr = v8::BigInt::NewFromUnsigned(
+      isolate_, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(data)));
+  auto attrs = static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontEnum | v8::DontDelete);
+  return global()->DefineOwnProperty(scope.context(), sym, ptr, attrs).FromMaybe(false);
+}
+
 Local<Object> NodeInstance::global() const { return setup_->context()->Global(); }
 
 Local<String> NodeInstance::Str(const std::string& s) const {
@@ -348,7 +398,7 @@ void NodeInstance::DrainMicrotasks() {
 }
 
 template <typename F>
-Outcome NodeInstance::Invoke(F&& fn) {
+Outcome NodeInstance::Invoke(F&& fn, bool release) {
   Outcome out;
   if (!alive()) {
     out.status = Outcome::kTerminated;
@@ -357,6 +407,9 @@ Outcome NodeInstance::Invoke(F&& fn) {
   }
   bool terminated = false;
   {
+    // Declared first, so the host thread state is re-entered only after the CallbackScope
+    // below has run nextTicks / microtasks (JS as well).
+    HostUnlock unlock(host_ctx_, release);
     // CallbackScope: makes this look like a regular Node.js callback, so the
     // nextTick queue and microtasks run when it closes. Our own TryCatch is
     // inside it so exceptions are reported to Python rather than treated as
@@ -433,7 +486,9 @@ Outcome NodeInstance::UnpackSettled(Local<Value> settled) {
 
 Outcome NodeInstance::WaitForSettled(Local<Promise> promise) {
   Outcome out;
-  node::MultiIsolatePlatform* platform = EnsureNodeProcess(nullptr);
+  // Spinning the loop runs arbitrary JS (timers, I/O callbacks, ...): leave the host.
+  HostUnlock unlock(host_ctx_, true);
+  node::MultiIsolatePlatform* platform = platform_;
   uv_loop_t* loop = setup_->event_loop();
   while (promise->State() == Promise::kPending) {
     if (!alive()) break;
@@ -480,7 +535,7 @@ Outcome NodeInstance::Await(Local<Value> value) {
 }
 
 Outcome NodeInstance::Call(Local<Value> fn, Local<Value> recv,
-                           std::vector<Local<Value>>& args, bool await_result) {
+                           std::vector<Local<Value>>& args, bool await_result, bool release) {
   Local<Context> ctx = context();
   if (fn.IsEmpty() || !fn->IsFunction()) {
     Outcome out;
@@ -490,13 +545,13 @@ Outcome NodeInstance::Call(Local<Value> fn, Local<Value> recv,
   }
   Outcome out = Invoke([&]() {
     return fn.As<Function>()->Call(ctx, recv, static_cast<int>(args.size()), args.data());
-  });
+  }, release);
   if (out.ok() && await_result) return Await(out.value);
   return CheckUncaught(out);
 }
 
 Outcome NodeInstance::CallHelper(const char* name, std::vector<Local<Value>> args,
-                                 bool await_result) {
+                                 bool await_result, bool release) {
   Outcome out;
   if (!alive()) {
     out.status = Outcome::kTerminated;
@@ -510,7 +565,7 @@ Outcome NodeInstance::CallHelper(const char* name, std::vector<Local<Value>> arg
     out.message = std::string("missing bridge helper ") + name;
     return out;
   }
-  return Call(fn, bridge, args, await_result);
+  return Call(fn, bridge, args, await_result, release);
 }
 
 Outcome NodeInstance::GetProperty(Local<Value> obj, Local<Value> key) {
@@ -566,7 +621,8 @@ Outcome NodeInstance::Run(const std::string& code, const std::string& filename,
   std::vector<Local<Value>> args = {
       Str(code), filename.empty() ? Local<Value>(v8::Undefined(isolate_))
                                   : Local<Value>(Str(filename))};
-  Outcome out = CallHelper("evaluate", args);
+  // evaluate() runs the user's code: leave the host thread state meanwhile.
+  Outcome out = CallHelper("evaluate", args, /*await_result=*/false, /*release=*/true);
   if (!out.ok()) return out;
   Local<Context> ctx = context();
   if (!out.value->IsObject()) {
@@ -600,8 +656,9 @@ Outcome NodeInstance::SpinEventLoop() {
     out.message = "the Node.js interpreter has been stopped or closed";
     return out;
   }
-  node::MultiIsolatePlatform* platform = EnsureNodeProcess(nullptr);
+  node::MultiIsolatePlatform* platform = platform_;
   uv_loop_t* loop = setup_->event_loop();
+  HostUnlock unlock(host_ctx_, true);
   do {
     uv_run(loop, UV_RUN_DEFAULT);
     if (!alive()) break;

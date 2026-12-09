@@ -1,12 +1,93 @@
 #include "pywrapper.h"
 #include <iostream>
+#include <cstring>
+#include <mutex>
 #include <sstream>
 #include <napi.h>
 #ifndef _WIN32
 #include <dlfcn.h>
 #endif
 
-PyBridge::PyBridge() : next_handle_(1) {
+PyAttach::PyAttach(nodebridge_owner* owner) : owner_(owner) {
+    if (owner_) {
+        ok_ = owner_->attach(owner_, &token_) == 0;
+    } else if (Py_IsInitialized()) {
+        gil_ = PyGILState_Ensure();
+        ok_ = true;
+    }
+}
+
+PyAttach::~PyAttach() {
+    if (!ok_) return;
+    if (owner_) owner_->detach(owner_, token_);
+    else PyGILState_Release(gil_);
+}
+
+std::string FetchPythonError() {
+    if (!PyErr_Occurred()) return "unknown error";
+#if defined(Py_LIMITED_API) && Py_LIMITED_API + 0 >= 0x030C0000
+    PyObject* value = PyErr_GetRaisedException();
+    PyObject* type = value ? reinterpret_cast<PyObject*>(Py_TYPE(value)) : nullptr;
+    Py_XINCREF(type);
+#else
+    PyObject *type = nullptr, *value = nullptr, *tb = nullptr;
+    PyErr_Fetch(&type, &value, &tb);
+    PyErr_NormalizeException(&type, &value, &tb);
+    Py_XDECREF(tb);
+#endif
+    std::string out;
+    if (type) {
+        PyObject* name = PyObject_GetAttrString(type, "__name__");
+        const char* s = name ? PyUnicode_AsUTF8AndSize(name, nullptr) : nullptr;
+        out = s ? s : "Exception";
+        Py_XDECREF(name);
+    }
+    if (value) {
+        PyObject* str = PyObject_Str(value);
+        const char* s = str ? PyUnicode_AsUTF8AndSize(str, nullptr) : nullptr;
+        if (s && *s) out += std::string(out.empty() ? "" : ": ") + s;
+        Py_XDECREF(str);
+    }
+    Py_XDECREF(type);
+    Py_XDECREF(value);
+    PyErr_Clear();
+    return out.empty() ? "unknown error" : out;
+}
+
+namespace {
+std::mutex g_standalone_mu;
+int g_standalone_bridges = 0;  // live bridges without an owner record
+}  // namespace
+
+std::vector<PyObject*> PyRefStore::TakeAll(bool close) {
+    std::vector<PyObject*> out;
+    std::lock_guard<std::mutex> lock(mu);
+    if (close) released = true;
+    for (auto& kv : handles) out.push_back(kv.second);
+    handles.clear();
+    for (PyWorkerRefs* w : workers) {
+        for (PyObject** slot : {&w->fn, &w->args, &w->result}) {
+            if (*slot) out.push_back(*slot);
+            *slot = nullptr;
+        }
+    }
+    out.insert(out.end(), orphans.begin(), orphans.end());
+    orphans.clear();
+    return out;
+}
+
+void PyRefStore::CloseHook(void* data) {
+    // Called by nodebridge attached to the owning interpreter, after every in-flight callback
+    // has finished and before the interpreter is torn down.
+    auto* sp = static_cast<std::shared_ptr<PyRefStore>*>(data);
+    std::vector<PyObject*> refs = (*sp)->TakeAll(/*close=*/true);
+    for (PyObject* o : refs) Py_DECREF(o);  // may run finalizers: nothing is locked here
+    delete sp;
+}
+
+PyBridge::PyBridge(nodebridge_owner* owner, nodebridge_owner_release_fn release)
+    : store_(std::make_shared<PyRefStore>()), next_handle_(1), owner_(owner),
+      release_owner_(release) {
 #ifndef _WIN32
     // node dlopen()s this addon with RTLD_LOCAL, so libpython's symbols are not
     // visible to the C extension modules Python loads later (math, _decimal,
@@ -17,28 +98,74 @@ PyBridge::PyBridge() : next_handle_(1) {
         dlopen(info.dli_fname, RTLD_NOW | RTLD_GLOBAL | RTLD_NOLOAD);
     }
 #endif
+    // Inside nodebridge the owning interpreter is running already and is never initialized
+    // or finalized from here. Release what we hold when it exits (see PyRefStore).
+    if (owner_) {
+        hook_data_ = new std::shared_ptr<PyRefStore>(store_);
+        if (owner_->add_close_hook(owner_, &PyRefStore::CloseHook, hook_data_) != 0) {
+            delete hook_data_;  // already closed: nothing can be attached, nothing is held
+            hook_data_ = nullptr;
+        }
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_standalone_mu);
     if (!Py_IsInitialized()) {
         Py_Initialize();
+        // Detach, so PyAttach (PyGILState_Ensure) works the same on every thread
+        // (environment threads, libuv threadpool for callAsync).
+        main_ts_ = PyEval_SaveThread();
+        owns_python_ = true;
+        init_thread_ = std::this_thread::get_id();
     }
+    ++g_standalone_bridges;
 }
 
 PyBridge::~PyBridge() {
-    // 释放所有 handles
-    handles_.clear();
-    if (Py_IsInitialized()) {
+    {
+        PyAttach py(owner_);
+        if (py.ok()) {
+            std::vector<PyObject*> refs = store_->TakeAll(/*close=*/false);
+            for (PyObject* o : refs) Py_DECREF(o);
+            // Not closed while we are attached, so the hook has not run: take it back.
+            if (hook_data_ && owner_->remove_close_hook(owner_, &PyRefStore::CloseHook, hook_data_))
+                delete hook_data_;
+        }
+        // else: the owning interpreter is closed. Its close hook has released (or, if it is
+        // still running on the closing thread, is releasing) everything in store_ and frees
+        // hook_data_; the hook keeps store_ alive through its own shared_ptr.
+        hook_data_ = nullptr;
+    }
+    if (owner_) {
+        if (release_owner_) release_owner_(owner_);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_standalone_mu);
+    --g_standalone_bridges;
+    // Finalize only the runtime this addon started, once no other environment (worker
+    // thread) uses it, on the thread that initialized it.
+    if (owns_python_ && g_standalone_bridges == 0 && Py_IsInitialized() &&
+        init_thread_ == std::this_thread::get_id()) {
+        PyEval_RestoreThread(main_ts_);
         Py_Finalize();
     }
 }
 
 PyObject* PyBridge::run_code_get_locals(const std::string& code, const std::string& filename) {
-    PyGILState_STATE gstate = PyGILState_Ensure();
-
+    // One namespace for globals and locals, like a module: functions defined by the code
+    // see its imports and other top-level names.
     PyObject* globals = PyDict_New(); // new ref
-    PyObject* locals = PyDict_New();  // new ref
+    if (!globals) return nullptr;
+    PyObject* locals = globals;
+    Py_INCREF(locals);
 
     // fill globals with builtins
     PyObject* builtins = PyEval_GetBuiltins(); // borrowed
     PyDict_SetItemString(globals, "__builtins__", builtins);
+    PyObject* name = PyUnicode_FromString("__pybridge__");
+    if (name) {
+        PyDict_SetItemString(globals, "__name__", name);
+        Py_DECREF(name);
+    }
 
     // PyRun_StringFlags is not in the Limited API: compile, then evaluate.
     PyObject* code_obj = Py_CompileString(code.c_str(),
@@ -46,19 +173,14 @@ PyObject* PyBridge::run_code_get_locals(const std::string& code, const std::stri
                                           Py_file_input); // new ref
     PyObject* res = code_obj ? PyEval_EvalCode(code_obj, globals, locals) : nullptr;
     Py_XDECREF(code_obj);
+    Py_DECREF(globals);
     if (!res) {
-        PyErr_Print();
-        Py_XDECREF(res);
-        PyGILState_Release(gstate);
-        Py_DECREF(globals);
         Py_DECREF(locals);
         return nullptr;
     }
     Py_DECREF(res);
 
     // return locals (new ref), caller must DECREF
-    PyGILState_Release(gstate);
-    Py_DECREF(globals);
     return locals;
 }
 
@@ -70,7 +192,9 @@ PyObject* PyBridge::get_top_level_objects(PyObject* locals_dict) {
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject* k = PyList_GetItem(keys, i); // borrowed
         const char* name = PyUnicode_AsUTF8AndSize(k, nullptr);
-        if (!name) continue;
+        if (!name) { PyErr_Clear(); continue; }
+        // injected by run_code_get_locals, not defined by the code
+        if (strcmp(name, "__builtins__") == 0 || strcmp(name, "__name__") == 0) continue;
         PyObject* v = PyDict_GetItem(locals_dict, k); // borrowed
         if (!v) continue;
         // store v into out (INCREF)
@@ -83,19 +207,55 @@ PyObject* PyBridge::get_top_level_objects(PyObject* locals_dict) {
 
 py_handle_t PyBridge::register_object(PyObject* pyobj) {
     if (!pyobj) return 0;
+    std::lock_guard<std::mutex> lock(store_->mu);
+    if (store_->released) return 0;  // cannot happen while attached; be defensive
     py_handle_t h = next_handle_++;
-    handles_[h] = std::make_unique<PyObjectHandle>(pyobj);
+    Py_INCREF(pyobj);
+    store_->handles[h] = pyobj;
     return h;
 }
 
 PyObject* PyBridge::get_object(py_handle_t h) {
-    auto it = handles_.find(h);
-    if (it == handles_.end()) return nullptr;
-    return it->second->obj;
+    std::lock_guard<std::mutex> lock(store_->mu);
+    auto it = store_->handles.find(h);
+    return it == store_->handles.end() ? nullptr : it->second;
 }
 
 void PyBridge::release_object(py_handle_t h) {
-    handles_.erase(h);
+    PyObject* o = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(store_->mu);
+        auto it = store_->handles.find(h);
+        if (it == store_->handles.end()) return;
+        o = it->second;
+        store_->handles.erase(it);
+    }
+    Py_DECREF(o);  // outside the lock: may run finalizers
+}
+
+void PyBridge::AddWorker(PyWorkerRefs* w) {
+    std::lock_guard<std::mutex> lock(store_->mu);
+    store_->workers.insert(w);
+}
+
+void PyBridge::DropWorker(PyWorkerRefs* w) {
+    PyObject* refs[3];
+    {
+        std::lock_guard<std::mutex> lock(store_->mu);
+        store_->workers.erase(w);
+        refs[0] = w->fn; refs[1] = w->args; refs[2] = w->result;
+        w->fn = w->args = w->result = nullptr;
+    }
+    for (PyObject* o : refs) Py_XDECREF(o);
+}
+
+void PyBridge::ParkWorker(PyWorkerRefs* w) {
+    std::lock_guard<std::mutex> lock(store_->mu);
+    store_->workers.erase(w);
+    for (PyObject** slot : {&w->fn, &w->args, &w->result}) {
+        if (*slot && !store_->released) store_->orphans.push_back(*slot);
+        *slot = nullptr;  // released already: the interpreter is gone, leak
+    }
 }
 
 bool PyBridge::py_to_basic(PyObject* obj, std::string& out) {
@@ -107,6 +267,10 @@ bool PyBridge::py_to_basic(PyObject* obj, std::string& out) {
         return true;
     } else if (PyLong_Check(obj)) {
         long long v = PyLong_AsLongLong(obj);
+        if (v == -1 && PyErr_Occurred()) {
+            PyErr_Clear();
+            return false;
+        }
         std::ostringstream ss;
         ss << v;
         out = ss.str();

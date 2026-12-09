@@ -212,14 +212,39 @@ class ShutdownTests(unittest.TestCase):
         """)
         self.assertClean(p)
 
-    def test_module_shutdown_is_idempotent_and_default_interp(self):
+    def test_module_shutdown_is_idempotent_and_closes_all(self):
         p, lines, _ = self.run_py("""
-            nodebridge.run_js("setTimeout(()=>require('fs').appendFileSync(process.env.NB_MARK,'legacy\\\\n'),60)")
+            other = nodebridge.NodeInterpreter()
+            other.run("setTimeout(()=>require('fs').appendFileSync(process.env.NB_MARK,'other\\\\n'),60)")
             nodebridge.shutdown(); nodebridge.shutdown()
-            assert ni.closed
+            assert ni.closed and other.closed
         """)
         self.assertClean(p)
-        self.assertEqual(lines, ["legacy"], lines)
+        self.assertEqual(lines, ["other"], lines)
+
+    def test_atexit_hook_is_a_c_function_object(self):
+        # The hook is a C function object (PyCFunction_New) registered with atexit at import
+        # time; unregistering a different callable leaves it in place, and it still runs.
+        p, lines, _ = self.run_py("""
+            import atexit
+            assert atexit._ncallbacks() >= 1
+            atexit.unregister(nodebridge.shutdown)
+            assert atexit._ncallbacks() >= 1
+            ni.run("process.on('exit',c=>require('fs').appendFileSync(MARK,'exit-'+c+'\\\\n'))")
+            print('ncallbacks', atexit._ncallbacks())
+        """)
+        self.assertClean(p)
+        self.assertEqual(lines, ["exit-0"], lines)
+
+    def test_every_open_interpreter_drains_at_exit(self):
+        p, lines, _ = self.run_py("""
+            others = [nodebridge.NodeInterpreter() for _ in range(3)]
+            for i, o in enumerate(others):
+                o.set('MARK', MARK)
+                o.run("setTimeout(()=>require('fs').appendFileSync(MARK,'o%d\\\\n'),50)" % i)
+        """)
+        self.assertClean(p)
+        self.assertEqual(sorted(lines), ["o0", "o1", "o2"], lines)
 
     @unittest.skipUnless(sys.platform == "win32", "Windows-only: native-addon (cmake-js / node.dll) teardown regression, 0xC0000409")
     @unittest.skipUnless(zmq_dir(), "needs NODEBRIDGE_TEST_ADDON_DIR with node_modules/zeromq")

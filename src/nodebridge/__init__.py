@@ -155,7 +155,6 @@ try:
         NodeInterpreter,
         NodeObject,
         node_version,
-        run_js,
         shutdown,
     )
 except ImportError as _e:
@@ -170,7 +169,6 @@ except ImportError as _e:
                 NodeInterpreter,
                 NodeObject,
                 node_version,
-                run_js,
                 shutdown,
             )
         except ImportError as _e2:
@@ -495,5 +493,5 @@ def node_exe() -> str | None:
     return str(p) if p else None
 
 
-__all__ = ["NodeInterpreter", "NodeObject", "JSError", "run_js", "shutdown", "node_version", "NODE_VERSION",
+__all__ = ["NodeInterpreter", "NodeObject", "JSError", "shutdown", "node_version", "NODE_VERSION",
            "node_dir", "include_dir", "npm_path", "node_exe"]

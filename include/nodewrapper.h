@@ -10,6 +10,12 @@
 //   * Code is evaluated through a small JS bootstrap (src/js/bootstrap.js) that
 //     uses vm.runInThisContext + Node's default ESM loader, so `import()` and
 //     (after source transformation) static `import` statements work.
+//   * Threads (same model as Node.js worker_threads): an instance is used by one
+//     thread at a time (the embedder serialises access per instance; Scope holds
+//     the v8::Locker), different instances run in parallel on different threads.
+//     Nothing here is process-global except the platform / per-process init.
+//     Long-running JS can leave the host's thread state (Python: GIL) via
+//     SetHostThreadHooks; nodewrapper never calls into the host while released.
 #pragma once
 
 #ifndef NODEWRAPPER_H
@@ -19,6 +25,7 @@
 #include <uv.h>
 #include <v8.h>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -33,6 +40,15 @@ node::MultiIsolatePlatform* EnsureNodeProcess(std::string* error);
 // Exit-time drain budget in seconds. `requested` >= 0 wins; otherwise the
 // NODEBRIDGE_EXIT_TIMEOUT environment variable (default 5). 0 = wait forever.
 double ExitTimeoutSeconds(double requested);
+
+// Host thread-state hooks (process-wide, set once). Long-running JavaScript -- Run(),
+// Call(..., release=true), Await(), SpinEventLoop() -- calls leave(ctx) before handing the
+// thread to V8/libuv and enter(ctx, token) afterwards, so other host threads keep running
+// while this isolate executes (CPython: PyEval_SaveThread / PyEval_RestoreThread). ctx is
+// the instance's host context (set_host_context); leave() returns nullptr when there is
+// nothing to release (e.g. already released), and enter() ignores a nullptr token. Null
+// hooks or a null context (the default) = never release.
+void SetHostThreadHooks(void* (*leave)(void* ctx), void (*enter)(void* ctx, void* token));
 
 // How NodeInstance::Drain / Close wind the environment down (node.exe-style).
 struct ShutdownOptions {
@@ -95,15 +111,17 @@ class NodeInstance {
   Outcome Run(const std::string& code, const std::string& filename, bool await_result);
 
   // Call fn with receiver and args (inside a node::CallbackScope).
+  // release: leave the host thread state while the function runs (see SetHostThreadHooks).
   Outcome Call(v8::Local<v8::Value> fn, v8::Local<v8::Value> recv,
-               std::vector<v8::Local<v8::Value>>& args, bool await_result = false);
+               std::vector<v8::Local<v8::Value>>& args, bool await_result = false,
+               bool release = false);
   Outcome GetProperty(v8::Local<v8::Value> obj, v8::Local<v8::Value> key);
   Outcome SetProperty(v8::Local<v8::Value> obj, v8::Local<v8::Value> key,
                       v8::Local<v8::Value> value);
   Outcome HasProperty(v8::Local<v8::Value> obj, v8::Local<v8::Value> key);
   // Call bridge helper `name` (see bootstrap.js) with args.
   Outcome CallHelper(const char* name, std::vector<v8::Local<v8::Value>> args,
-                     bool await_result = false);
+                     bool await_result = false, bool release = false);
   // await a promise (or pass a non-promise through).
   Outcome Await(v8::Local<v8::Value> value);
   // Run the event loop until it has no more work (timers, I/O, ...).
@@ -112,6 +130,15 @@ class NodeInstance {
 
   v8::Local<v8::Object> global() const;
   v8::Local<v8::String> Str(const std::string& s) const;
+
+  // Host context passed to the SetHostThreadHooks callbacks (not owned).
+  void set_host_context(void* ctx) { host_ctx_ = ctx; }
+  void* host_context() const { return host_ctx_; }
+
+  // Define globalThis[Symbol.for(key)] = BigInt(address of data): read-only, non-enumerable
+  // and non-configurable, so JS cannot replace it (addons read it with napi_get_value_bigint_uint64). Takes
+  // its own Scope; call before any user code runs.
+  bool DefineHiddenPointer(const char* key, void* data);
 
   // node.exe's exit sequence (node::SpinEventLoop): run the loop dry, emit
   // 'beforeExit' (re-spinning while it schedules work), then 'exit'. The drain
@@ -130,17 +157,19 @@ class NodeInstance {
  private:
   NodeInstance() = default;
   template <typename F>
-  Outcome Invoke(F&& fn);
+  Outcome Invoke(F&& fn, bool release = false);
   Outcome WaitForSettled(v8::Local<v8::Promise> promise);
   Outcome UnpackSettled(v8::Local<v8::Value> settled);
   Outcome CheckUncaught(Outcome outcome);
   void DrainMicrotasks();
 
   std::unique_ptr<node::CommonEnvironmentSetup> setup_;
+  node::MultiIsolatePlatform* platform_ = nullptr;
+  void* host_ctx_ = nullptr;
   v8::Isolate* isolate_ = nullptr;
   node::Environment* env_ = nullptr;
   v8::Global<v8::Object> bridge_;
-  bool stopped_ = false;
+  std::atomic<bool> stopped_{false};  // also set by RequestStop / process.exit()
   bool drained_ = false;
   bool draining_ = false;
   int exit_code_ = 0;

@@ -43,7 +43,7 @@ class FreeThreadingTests(unittest.TestCase):
             for t in threads:
                 t.join()
             self.assertFalse(errors, errors)
-            # Calls are serialised by the process-wide lock, so the counter is exact.
+            # Calls on one interpreter are serialised by its isolate lock, so the counter is exact.
             self.assertEqual(js["n"], 16 * 50)
 
     def test_isolated_interpreters_on_separate_threads(self):

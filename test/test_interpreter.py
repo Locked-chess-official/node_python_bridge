@@ -132,10 +132,15 @@ class SharedNamespaceTests(unittest.TestCase):
             self.assertTrue(js.closed)
             self.assertEqual(js.exit_code, 3)
 
-    def test_legacy_run_js(self):
-        env = nodebridge.run_js("var legacyA = 123; var legacyB = 'hello';")
-        self.assertEqual(env["legacyA"], 123)
-        self.assertEqual(env["legacyB"], "hello")
+    def test_run_js_was_removed(self):
+        # the legacy module-level run_js() is gone; use NodeInterpreter().run() / .globals()
+        self.assertFalse(hasattr(nodebridge, "run_js"))
+        self.assertNotIn("run_js", nodebridge.__all__)
+        with NodeInterpreter() as js:
+            js.run("var legacyA = 123; var legacyB = 'hello';")
+            env = js.globals()
+            self.assertEqual(env["legacyA"], 123)
+            self.assertEqual(env["legacyB"], "hello")
 
 
 class ImportTests(unittest.TestCase):
@@ -222,8 +227,9 @@ class ImportTests(unittest.TestCase):
 
 
 class ThreadingTests(unittest.TestCase):
-    """Calls from several Python threads are serialised by the bridge lock (needed for the
-    abi3t build on free-threaded 3.15t, where the module declares Py_MOD_GIL_NOT_USED)."""
+    """Calls from several Python threads: each NodeInterpreter has its own isolate lock, so calls
+    on one interpreter are serialised while different interpreters run in parallel (needed on
+    free-threaded builds, where the module declares Py_MOD_GIL_NOT_USED)."""
 
     def test_concurrent_threads(self):
         import gc

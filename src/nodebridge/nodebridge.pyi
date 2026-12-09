@@ -28,7 +28,10 @@ class NodeObject:
     def __setitem__(self, key: str | int, value: Any) -> None: ...
 
 class NodeInterpreter:
-    """An isolated Node.js environment (own isolate, context and event loop)."""
+    """An isolated Node.js environment (own isolate, context and event loop).
+
+    Thread-safe: calls on one interpreter are serialised, different interpreters run in
+    parallel (like Node.js worker threads)."""
     closed: bool
     cwd: str
     exit_code: int | None
@@ -55,9 +58,10 @@ class NodeInterpreter:
     def __enter__(self) -> NodeInterpreter: ...
     def __exit__(self, *exc: Any) -> bool: ...
 
-def run_js(code: str) -> dict[str, JSValue]: ...
 def shutdown(timeout: float | None = None) -> None:
-    """Shut down every open NodeInterpreter node.exe-style (also registered with atexit)."""
+    """Shut down every open NodeInterpreter of this Python interpreter node.exe-style
+    (also registered with atexit, per interpreter)."""
+
 def node_version() -> str: ...
 
 def node_dir() -> str | None:
@@ -70,4 +74,3 @@ def npm_path() -> str | None:
 def node_exe() -> str | None:
     """Real node executable for npm scripts / node-gyp: local tree, then bundled (Windows);
     custom-tree builds only on Linux/macOS; never PATH. None if there is none."""
-
