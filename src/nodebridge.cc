@@ -22,6 +22,7 @@
 
 #include "nodewrapper.h"
 #include "nodebridge_owner.h"
+#include "py_compat.h"
 
 #include <node_buffer.h>
 
@@ -241,13 +242,7 @@ void DrainPending(Core* c);  // defined after the payload accessors
 // ---------------------------------------------------------------------------
 // Owner record: thread bookkeeping and the attach protocol for JS -> Python callbacks
 // ---------------------------------------------------------------------------
-PyThreadState* UncheckedTstate() {
-#if PY_VERSION_HEX >= 0x030D0000
-  return PyThreadState_GetUnchecked();
-#else
-  return _PyThreadState_UncheckedGet();
-#endif
-}
+PyThreadState* UncheckedTstate() { return nb_PyThreadState_GetThisThread(); }
 
 // The current (attached) thread runs this environment for the scope's lifetime. Nests
 // (JS -> Python -> nodebridge re-entry on one thread); restores the previous record.
@@ -861,7 +856,7 @@ void Unregister(Core* c) {
 // May tp_dealloc / ~Core detach from Python while they tear an environment down? Yes, except
 // while the runtime is finalizing (the finalizing thread is the only one allowed to run, and
 // pybridge callbacks already fail by then, see Registry::py_closed).
-inline bool CanDetachInDealloc() { return !Py_IsFinalizing(); }
+inline bool CanDetachInDealloc() { return !nb_Py_IsFinalizing(); }
 
 // Shut an interpreter down (isolate lock held). The Node.js environment first runs node.exe's
 // exit sequence (event loop to completion, 'beforeExit', 'exit'; bounded by `timeout`, see
