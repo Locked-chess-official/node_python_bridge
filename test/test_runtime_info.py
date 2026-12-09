@@ -86,11 +86,18 @@ class RecordedPathLookupTest(unittest.TestCase):
         self.rt = types.SimpleNamespace()
         self._p = mock.patch.object(nbmain, "_runtime_info", lambda: self.rt)
         self._p.start()
+        # the installed package (wheel smoke stage) may ship nodebridge/node/node_modules/npm;
+        # point the bundled-npm lookup at a path that does not exist so these tests only see
+        # the recorded path (BundledNpmPresentTest covers a bundled npm being present)
+        self._pb0 = mock.patch.object(nbmain, "_bundled_npm_dir",
+                                      lambda: self.tmp / "no_bundled_npm" / "node_modules" / "npm")
+        self._pb0.start()
         self._saved = {k: os.environ.get(k) for k in ("NODEBRIDGE_NPM_CLI", "NODEBRIDGE_NODE_DIR")}
         for k in self._saved:
             os.environ.pop(k, None)
 
     def tearDown(self):
+        self._pb0.stop()
         self._p.stop()
         for k, v in self._saved.items():
             if v is None:
@@ -135,6 +142,69 @@ class RecordedPathLookupTest(unittest.TestCase):
         got, tree = nbmain.node_exe_source()
         self.assertNotEqual(got, exe.resolve())
         self.assertIsNone(tree)
+
+
+class BundledNpmPresentTest(unittest.TestCase):
+    """The wheel smoke stage runs the suite against an installed wheel, which may ship the npm
+    CLI (nodebridge/node/node_modules/npm). The bundled npm always comes before the recorded
+    build-time NPM_DIR (it is matched to the Node.js the wheel ships with); the recorded npm is
+    only a fallback when nothing is bundled. Simulate both with a fake bundled npm dir."""
+
+    def setUp(self):
+        RecordedPathLookupTest.setUp(self)
+        self.bundled_dir = self.tmp / "pkg" / "node" / "node_modules" / "npm"
+        self.bundled_cli = RecordedPathLookupTest.make_npm(self, self.bundled_dir)
+        self.use_bundled(self.bundled_dir)
+        self._saved_src = {k: os.environ.get(k) for k in ("NODE_SOURCE_DIR", "NODE_DIR")}
+        for k in self._saved_src:
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        self._pb.stop()
+        for k, v in self._saved_src.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        RecordedPathLookupTest.tearDown(self)
+
+    def use_bundled(self, d: Path):
+        if getattr(self, "_pb", None) is not None:
+            self._pb.stop()
+        self._pb = mock.patch.object(nbmain, "_bundled_npm_dir", lambda: d)
+        self._pb.start()
+
+    def record_npm(self) -> Path:
+        d = self.tmp / "tree" / "deps" / "npm"
+        cli = RecordedPathLookupTest.make_npm(self, d)
+        self.rt.NPM_DIR = str(d)
+        return cli
+
+    def test_bundled_npm_beats_recorded_npm_in_link_mode(self):
+        self.rt.BUNDLED = False
+        recorded = self.record_npm()
+        self.assertNotEqual(recorded, self.bundled_cli)
+        self.assertEqual(nbmain.find_npm_cli("npm"), self.bundled_cli)
+
+    def test_bundled_npm_beats_recorded_npm_in_bundled_mode(self):
+        self.rt.BUNDLED = True
+        recorded = self.record_npm()
+        self.assertNotEqual(recorded, self.bundled_cli)
+        self.assertEqual(nbmain.find_npm_cli("npm"), self.bundled_cli)
+
+    def test_recorded_npm_used_when_nothing_is_bundled(self):
+        self.rt.BUNDLED = False
+        recorded = self.record_npm()
+        self.use_bundled(self.tmp / "pkg" / "node" / "no_npm_here")
+        self.assertEqual(nbmain.find_npm_cli("npm"), recorded)
+
+    def test_explicit_override_beats_bundled_and_recorded_npm(self):
+        self.rt.BUNDLED = False
+        self.record_npm()
+        d = self.tmp / "override" / "deps" / "npm"
+        cli = RecordedPathLookupTest.make_npm(self, d)
+        os.environ["NODEBRIDGE_NPM_CLI"] = str(cli)
+        self.assertEqual(nbmain.find_npm_cli("npm"), cli)
 
 
 if __name__ == "__main__":
