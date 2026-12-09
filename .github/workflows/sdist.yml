@@ -39,12 +39,32 @@ jobs:
           tar tzf dist/*.tar.gz | head -100
       - name: Check the sdist
         run: |
-          python -c "import tarfile, pathlib; \
-            a = next(pathlib.Path('dist').glob('*.tar.gz')); \
-            t = tarfile.open(a); names = t.getnames(); \
-            assert 'setup.py' in names and 'MANIFEST.in' in names, names; \
-            assert not any(n.endswith(('.pyd', '.dll', '.so', '.lib', '.a')) for n in names), 'built binary in sdist'; \
-            print('OK sdist:', a.name, len(names), 'files')"
+          python - <<'PY'
+          import tarfile
+          import pathlib
+
+          archive = next(pathlib.Path("dist").glob("*.tar.gz"))
+          with tarfile.open(archive) as t:
+              names = t.getnames()
+
+          # Everything lives under one top-level dir (nodebridge-<version>/);
+          # strip it so the assertions below are version-independent.
+          tops = {n.split("/", 1)[0] for n in names}
+          assert len(tops) == 1, f"expected a single top-level dir, got {sorted(tops)}"
+          rel = [n.split("/", 1)[1] for n in names if "/" in n]
+
+          # Files the sdist MUST ship so setup.py can build from it.
+          for req in ("setup.py", "pyproject.toml", "MANIFEST.in", "README.md",
+                      "find_node.py", "get_python_config.py", "src/nodebridge.cc"):
+              assert req in rel, f"missing {req} in sdist"
+
+          # No built binaries may leak into the source distribution.
+          binary_exts = (".pyd", ".dll", ".so", ".lib", ".a", ".exp", ".obj", ".dylib", ".pdb")
+          bad = [n for n in rel if n.endswith(binary_exts)]
+          assert not bad, f"built binaries in sdist: {bad}"
+
+          print(f"OK sdist: {archive.name} ({len(rel)} files)")
+          PY
       - uses: actions/upload-artifact@v7
         with:
           name: sdist
