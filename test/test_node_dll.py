@@ -533,6 +533,7 @@ def _load_setup():
     return mod
 
 
+@unittest.skipUnless(IS_WIN, "Windows only: _prepare_node_dll / _ship_node_dll are Windows paths")
 class SetupNodeDllTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -1,0 +1,53 @@
+# Build the source distribution (sdist) of `nodebridge` -- once, on Linux.
+#
+# `nodebridge` publishes Windows wheels only (built by wheels.yml). Linux and macOS
+# never get wheels: on those platforms the package is always installed from the sdist
+# (`pip install nodebridge` builds the extension against the system's libnode), because
+# unix Node.js is already a shared build (libnode.so / libnode.dylib). So there is a
+# single platform-independent sdist, produced here on Linux.
+#
+# The sdist contains everything setup.py needs to build on the target machine
+# (see MANIFEST.in): find_node.py / get_python_config.py, tools/, headers, src/*.cc,
+# src/js and the vendored acorn. It must NOT contain built binaries (build/, dist/,
+# the local nodebridge/node/ SDK dir, .pyd/.dll/.so/.lib ...) -- those are excluded by
+# MANIFEST.in and .gitignore.
+#
+# Invoked by pypi.yml on a published release, or run manually as a reusable workflow.
+name: sdist
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  sdist:
+    name: build sdist (ubuntu)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build the sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --sdist --outdir dist
+          echo "sdist contents:"
+          tar tzf dist/*.tar.gz | head -100
+      - name: Check the sdist
+        run: |
+          python -c "import tarfile, pathlib; \
+            a = next(pathlib.Path('dist').glob('*.tar.gz')); \
+            t = tarfile.open(a); names = t.getnames(); \
+            assert 'setup.py' in names and 'MANIFEST.in' in names, names; \
+            assert not any(n.endswith(('.pyd', '.dll', '.so', '.lib', '.a')) for n in names), 'built binary in sdist'; \
+            print('OK sdist:', a.name, len(names), 'files')"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14

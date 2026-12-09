@@ -1,4 +1,6 @@
-# Build Windows wheels of `nodebridge` (Python -> Node.js).
+# Build Windows wheels of `nodebridge` (Python -> Node.js) -- WHEELS ONLY (no sdist; the
+# sdist is built once by sdist.yml, since unix platforms always install from source).
+# Invoked by pypi.yml on a published release, or run manually as a reusable workflow.
 #
 # Full CPython API: one version-specific wheel per interpreter
 # (cp310, cp311, ..., cp314t, plus 3.15 / 3.15t where the runner has them)
@@ -34,9 +36,10 @@
 # (pyproject [build-system] requires) because its import-table rewrite is reused.
 name: wheels
 
-# Manual only: push / pull_request run tests.yml (tests + lint), never the wheel matrix.
+# push / pull_request run tests.yml (tests + lint), never the wheel matrix.
 on:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -73,12 +76,12 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           python tools/node_dll.py check --arch ${{ matrix.arch }}
           if ($LASTEXITCODE) { exit 1 }
-      - name: Build wheel + sdist (setup.py fetches the prebuilt libnode for ${{ matrix.arch }})
+      - name: Build wheel (setup.py fetches the prebuilt libnode for ${{ matrix.arch }})
         shell: pwsh
         run: |
           python -c "import sys, sysconfig; print(sys.version); print(sysconfig.get_platform())"
           python -m pip install --upgrade pip build delvewheel
-          python -m build --outdir rawdist
+          python -m build --wheel --outdir rawdist
           Get-ChildItem rawdist
       - name: MSVC redistributable (source of the bundled mangled VC runtime)
         shell: pwsh
@@ -97,7 +100,6 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item repaired\*.whl dist\
-          Copy-Item rawdist\*.tar.gz dist\        # sdist, unchanged
           Get-ChildItem dist
       - name: Check tag and contents (libnode.dll bundled unrenamed, node.dll forwarder, headers + npm bundled)
         shell: pwsh

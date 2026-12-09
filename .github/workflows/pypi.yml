@@ -1,0 +1,57 @@
+# Publish nodebridge to PyPI: triggered only when a GitHub Release is published.
+#
+# A release carries the version tag (e.g. v0.3.0); the version string lives in setup.py.
+# This workflow builds every distributable -- the sdist (Linux, via sdist.yml) and all
+# Windows wheels (via wheels.yml, one version-specific wheel per CPython and Windows
+# architecture) -- and uploads the whole set to PyPI in one go using Trusted Publishing
+# (OpenID Connect): no PyPI token is stored in the repo.
+#
+#   * wheels.yml outputs the WHEELS ONLY (no sdist); sdist.yml outputs the sdist only.
+#   * Only Windows wheels exist: unix platforms always install from the source
+#     distribution, so the PyPI project needs the sdist plus the win_* wheels.
+#
+# Required one-time repo setup (owner):
+#   On the PyPI project "nodebridge": Settings -> Publishing -> add a Trusted Publisher
+#   for this GitHub repo + workflow file `pypi.yml` (leave the environment blank).
+#   Optional: to add a manual approval gate, also create a GitHub environment (e.g.
+#   "release") with required reviewers and set `environment: release` on the publish job.
+name: pypi
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build wheels
+    uses: ./.github/workflows/wheels.yml
+    # no inputs needed: wheels.yml builds the full Windows matrix from the release ref
+
+  build-sdist:
+    name: build sdist
+    uses: ./.github/workflows/sdist.yml
+
+  publish:
+    name: publish to PyPI
+    needs: [build, build-sdist]
+    runs-on: ubuntu-24.04
+    # Trusted publishing (OIDC): PyPI authenticates the repo+workflow, no token stored here.
+    permissions:
+      id-token: write          # trusted publishing (OIDC)
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "wheel-windows-*"
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: sdist
+          path: dist
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist

@@ -879,8 +879,16 @@ CMDCLASS = {"build_ext": NodeBuildExt}
 
 setup(
     name="nodebridge",
-    version="0.2.0",
+    version="0.3.0",
     description="Embed Node.js in Python (isolated interpreters, ESM import support)",
+    long_description=(ROOT / "README.md").read_text(encoding="utf-8"),
+    long_description_content_type="text/markdown",
+    url="https://github.com/Locked-chess-official/node_python_bridge",
+    project_urls={
+        "Homepage": "https://github.com/Locked-chess-official/node_python_bridge",
+        "Source": "https://github.com/Locked-chess-official/node_python_bridge",
+        "Issues": "https://github.com/Locked-chess-official/node_python_bridge/issues",
+    },
     packages=["nodebridge"],
     package_dir={"": "src"},
     # find_node.py / get_python_config.py live at the repo root so the build
