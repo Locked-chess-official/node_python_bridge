@@ -110,7 +110,9 @@ jobs:
           $tag = "cp$nodot-cp$nodot" + $(if ($free) { "t" } else { "" })
           # libnode releases with out/Release/node.exe must end up as nodebridge/node.exe
           $exeArgs = @()
-          if (Get-ChildItem build\libnode-prebuilt\*\out\Release\node.exe -ErrorAction SilentlyContinue) { $exeArgs = @('--require-node-exe') }
+          # fetch_libnode extracts into build\libnode-prebuilt\<tag>-<arch>\root\ (or ...\root\ for a local URL),
+          # so search recursively instead of assuming a fixed depth
+          if (Get-ChildItem build\libnode-prebuilt -Recurse -Filter node.exe -ErrorAction SilentlyContinue | Where-Object { $_.Directory.Name -eq 'Release' -and $_.Directory.Parent.Name -eq 'out' }) { $exeArgs = @('--require-node-exe') }
           else { echo "::warning::the fetched libnode release has no node.exe; the wheel will not bundle nodebridge/node.exe" }
           python .github/scripts/check_wheel.py dist libnode.dll "$tag-${{ matrix.arch == 'x64' && 'win_amd64' || matrix.arch == 'x86' && 'win32' || 'win_arm64' }}" --platform ${{ matrix.arch == 'x64' && 'win_amd64' || matrix.arch == 'x86' && 'win32' || 'win_arm64' }} --node-sdk --vcruntime --require-node-dll @exeArgs
       - name: Smoke test in a fresh venv of the building Python (no NODE_SOURCE_DIR)
