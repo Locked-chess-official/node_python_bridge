@@ -2,10 +2,11 @@
 //
 // One PyBridge per Node.js environment (napi instance data). Every Python API call runs inside
 // a PyAttach scope. In an environment created by nodebridge (Python -> Node.js) the
-// environment carries a nodebridge_owner record (include/nodebridge_owner.h): attaching goes
-// through it, so JS -> Python callbacks land in the owning (sub)interpreter on any thread, and
-// fail with a JS exception once that interpreter is finalized. In a plain node process
-// pybridge embeds Python itself and attaches with PyGILState_Ensure.
+// environment carries a nodebridge_owner record (include/nodebridge_owner.h). Callbacks attach
+// with PyGILState_Ensure (the main interpreter, the only one nodebridge runs in); the owner
+// record counts them as in flight and makes them fail with a JS exception once that
+// interpreter is finalized. In a plain node process pybridge embeds Python itself and
+// attaches with PyGILState_Ensure.
 #include <napi.h>
 #include <cstdint>
 #include <string>

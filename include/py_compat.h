@@ -22,7 +22,7 @@
  *   PEP 788 interpreter views     3.15+   users guard their code with NB_HAVE_PEP788.
  *
  * Already guarded at their use sites (the slot or feature only exists on newer versions):
- *   Py_mod_multiple_interpreters / Py_MOD_PER_INTERPRETER_GIL_SUPPORTED   3.12+
+ *   Py_mod_multiple_interpreters / Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED   3.12+
  *   Py_mod_gil / Py_MOD_GIL_NOT_USED                                      3.13+
  *   PyList_GetItemRef                                                     3.13+
  *

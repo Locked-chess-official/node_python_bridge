@@ -156,7 +156,7 @@ per-isolate task queues) are shared, and threads never touch another isolate's h
 * A thread waiting for a busy interpreter waits detached from Python, so there are no GIL/lock
   deadlocks. Garbage collection of `NodeObject`s never blocks: if their interpreter is busy, the V8
   handles are queued and released by the next call on it.
-* For CPU-bound parallel JS, create one interpreter per thread (or per subinterpreter).
+* For CPU-bound parallel JS, create one interpreter per thread.
 
 ### Notes and limitations
 
@@ -164,10 +164,11 @@ per-isolate task queues) are shared, and threads never touch another isolate's h
   JavaScript in parallel; calls on one interpreter are serialised.
 * Non-Python types: values with no Python equivalent stay as `NodeObject`; call `.to_python()` when you
   need a plain Python structure.
-* Subinterpreters: supported, including subinterpreters with their own GIL (`concurrent.interpreters`,
-  Python 3.14+). Each Python interpreter has its own module state, types, `JSError` and atexit hook;
-  `nodebridge.shutdown()` and the atexit hook only close the `NodeInterpreter`s created in that Python
-  interpreter. `NodeInterpreter` / `NodeObject` objects cannot be shared between Python interpreters.
+* Subinterpreters: **not supported**. Importing `nodebridge` in a subinterpreter (for example one
+  created with `concurrent.interpreters`, Python 3.14+) fails with `ImportError`, including in legacy
+  subinterpreters that share the GIL. Other Node.js addons that call back into Python use
+  `PyGILState_*`, which always targets the main interpreter, and would break inside a subinterpreter.
+  Use threads and one `NodeInterpreter` per thread for parallelism instead.
   `pybridge` loaded inside a `NodeInterpreter` calls back into the Python interpreter that created it
   (see [Inside nodebridge](#inside-nodebridge-callbacks-go-to-the-owning-python-interpreter)).
 * ESM caveat: imported bindings are plain globals, not live bindings; importing a name previously
@@ -552,16 +553,15 @@ JS `Error`s carrying the Python exception text.
 
 ### Inside nodebridge: callbacks go to the owning Python interpreter
 
-When `pybridge` is `require`d inside a `NodeInterpreter`, it does not initialize or finalize Python and
-does not use `PyGILState_Ensure`. nodebridge publishes an owner record on the environment
-(`include/nodebridge_owner.h`, under `Symbol.for('nodebridge.owner')`; `pybridge.ownedByNodebridge`
-is `true`), and every JS -> Python call attaches through it:
+When `pybridge` is `require`d inside a `NodeInterpreter`, it does not initialize or finalize Python.
+nodebridge publishes an owner record on the environment (`include/nodebridge_owner.h`, under
+`Symbol.for('nodebridge.owner')`; `pybridge.ownedByNodebridge` is `true`). Every JS -> Python call,
+on the environment's thread or on another thread (`callAsync`), attaches with `PyGILState_Ensure` /
+`PyGILState_Release`, i.e. to the main interpreter (nodebridge does not run in subinterpreters), and
+may re-enter nodebridge:
 
-* on the thread running the environment it re-attaches the thread state nodebridge saved when it
-  released the GIL to run JS (or uses it directly if it is still attached), so callbacks run in the
-  right (sub)interpreter and may re-enter nodebridge;
-* on other threads (`callAsync`) it attaches a temporary thread state of the owning interpreter
-  (`PyThreadState_EnsureFromView`, PEP 788, on 3.15+);
+* before attaching, the call registers itself with the owner record as an in-flight callback, and
+  unregisters after releasing Python;
 * when that interpreter exits, nodebridge's atexit hook marks it closed, waits (with the GIL
   released) for callbacks still running on other threads, then releases every Python object
   `pybridge` holds for it. Later calls, including through proxies created earlier, throw a JS

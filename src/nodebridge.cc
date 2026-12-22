@@ -132,9 +132,10 @@ inline NodeData* D(NodeObj* o) { return &o->data; }
 //     lock holder releases. NodeInterpreter's tp_dealloc, which closes the environment, then
 //     waits for the environment's in-flight work (event loop drain, pybridge callAsync on
 //     threadpool threads) detached from Python, like shutdown() and the atexit hook do.
-//   * state of one Python (sub)interpreter lives in the module state: heap types, JSError
-//     and the registry of open interpreters used by shutdown()/atexit. There is no static
-//     PyObject*, so the module supports subinterpreters with their own GIL.
+//   * the Python-side state lives in the module state: heap types, JSError and the registry
+//     of open interpreters used by shutdown()/atexit. There is no static PyObject*.
+//   * nodebridge only loads in the main interpreter (see Module_exec): other Node.js addons
+//     that call back into Python use PyGILState_* and would land in the main interpreter.
 // ---------------------------------------------------------------------------
 
 // Open NodeInterpreters of one module object (= one Python interpreter), for shutdown(), and
@@ -143,9 +144,9 @@ struct Registry {
   std::mutex mu;
   std::unordered_map<Core*, std::weak_ptr<Core>> live;
 
-  // In-flight JS -> Python callbacks (pybridge attach()..detach()) and the closed flag, both
+  // In-flight JS -> Python callbacks (pybridge begin_callback()..end_callback()) and the closed flag, both
   // guarded by cb_mu. CloseCallbacks() (atexit hook / module free) sets `closed`, then waits
-  // -- detached -- until `inflight` drops to the waiting thread's own callbacks; attach()
+  // -- detached -- until `inflight` drops to the waiting thread's own callbacks; begin_callback()
   // checks `closed` and increments `inflight` atomically, so no callback can attach to this
   // interpreter once it starts tearing down, and none is still attached when it does.
   std::mutex cb_mu;
@@ -160,9 +161,9 @@ struct Registry {
 };
 
 // Owner record of one Node.js environment (C ABI in include/nodebridge_owner.h), published on
-// the environment's global object for the pybridge addon. Besides the owning interpreter it
-// tracks which thread currently runs the environment and with which thread state, so a
-// callback from JS on that thread re-attaches exactly that thread state. Heap-allocated and
+// the environment's global object for the pybridge addon. It tracks which thread currently
+// runs the environment and with which thread state, so nodebridge can detach from and
+// re-attach to Python around long-running JS on that thread. Heap-allocated and
 // reference counted: the Core holds one reference, pybridge one per environment that uses it
 // (nodebridge_owner_acquire), so a record outlives its Core while pybridge still uses it.
 struct Owner : nodebridge_owner {
@@ -171,9 +172,6 @@ struct Owner : nodebridge_owner {
   std::atomic<unsigned long> thread{0};         // thread running the environment (0: none)
   std::atomic<PyThreadState*> tstate{nullptr};  // its thread state
   std::atomic<bool> detached{false};            // ... currently detached (JS is running)
-#if PY_VERSION_HEX >= 0x030F0000
-  PyInterpreterView* view = nullptr;            // PEP 788, for attaching from other threads
-#endif
 };
 
 // Process-wide set of live owner records (by address): nodebridge_owner_acquire() only hands
@@ -184,9 +182,6 @@ std::unordered_map<uintptr_t, Owner*>* g_owners = new std::unordered_map<uintptr
 
 void OwnerRelease(Owner* o) {
   if (!o || o->refs.fetch_sub(1) != 1) return;
-#if PY_VERSION_HEX >= 0x030F0000
-  if (o->view) PyInterpreterView_Close(o->view);  // needs no thread state (PEP 788)
-#endif
   delete o;  // no Python API: may run on any thread, attached or not
 }
 
@@ -276,7 +271,7 @@ class OwnerScope {
 // nodewrapper's host hooks (SetHostThreadHooks): detach from / re-attach to Python around
 // long-running JS. Only the thread that runs the environment (per the owner record) and only
 // if it is attached; otherwise a no-op (nullptr token). pybridge may re-attach and re-detach
-// the same thread state in between (OwnerAttach / OwnerDetach).
+// the same thread state in between (PyGILState_Ensure / PyGILState_Release in a callback).
 void* LeavePython(void* ctx) {
   Owner* o = static_cast<Owner*>(ctx);
   if (!o || o->detached.load() || o->thread.load() != PyThread_get_thread_ident()) return nullptr;
@@ -344,98 +339,19 @@ void EndCallback(Registry* r) {
   r->cb_cv.notify_all();
 }
 
-constexpr uintptr_t kTokNoop = 1;      // already attached with the right thread state
-constexpr uintptr_t kTokRestored = 2;  // re-attached the environment thread's own state
-
-struct ForeignAttach {                 // attach from a thread that does not run the env
-#if PY_VERSION_HEX >= 0x030F0000
-  PyThreadStateToken* token = nullptr; // PEP 788
-#endif
-  PyThreadState* prev = nullptr;       // thread state this thread had attached before
-  PyThreadState* mine = nullptr;       // temporary thread state of the owning interpreter
-};
-
-int OwnerAttach(nodebridge_owner* self, void** token) {
-  Owner* o = static_cast<Owner*>(self);
-  Registry* r = o->registry.get();
-  // Counted before attaching: CloseCallbacks() either sees this callback (and waits for it)
-  // or the callback sees `closed` (and never attaches).
-  if (!BeginCallback(r)) return -1;
-  if (o->thread.load() == PyThread_get_thread_ident()) {
-    // Same thread as the running environment: its thread state is the right one.
-    if (o->detached.load()) {
-      PyEval_RestoreThread(o->tstate.load());
-      o->detached.store(false);
-      *token = reinterpret_cast<void*>(kTokRestored);
-    } else {
-      *token = reinterpret_cast<void*>(kTokNoop);
-    }
-    return 0;
-  }
-  PyInterpreterState* interp = static_cast<PyInterpreterState*>(o->interp);
-  PyThreadState* cur = UncheckedTstate();
-  if (cur && PyThreadState_GetInterpreter(cur) == interp) {
-    *token = reinterpret_cast<void*>(kTokNoop);
-    return 0;
-  }
-  ForeignAttach* fa = new (std::nothrow) ForeignAttach();
-  if (!fa) {
-    EndCallback(r);
-    return -1;
-  }
-#if PY_VERSION_HEX >= 0x030F0000
-  if (o->view) {
-    // Kept on 3.15+ as a second line of defence: fails (NULL) instead of hanging if the
-    // interpreter is finalizing; restores the previously attached thread state on release.
-    fa->token = PyThreadState_EnsureFromView(o->view);
-    if (!fa->token) {
-      delete fa;
-      EndCallback(r);
-      return -1;
-    }
-    *token = fa;
-    return 0;
-  }
-#endif
-  // Not closed and counted: the interpreter cannot start tearing down before EndCallback.
-  if (cur) fa->prev = PyEval_SaveThread();
-  fa->mine = PyThreadState_New(interp);
-  if (!fa->mine) {
-    if (fa->prev) PyEval_RestoreThread(fa->prev);
-    delete fa;
-    EndCallback(r);
-    return -1;
-  }
-  PyEval_RestoreThread(fa->mine);
-  *token = fa;
-  return 0;
+// Callback bookkeeping for pybridge (nodebridge_owner.h, version 3). pybridge attaches to
+// Python itself with PyGILState_Ensure()/PyGILState_Release() (the main interpreter, the only
+// one nodebridge runs in); nodebridge only counts in-flight callbacks and refuses new ones
+// once the interpreter is closed.
+int OwnerBeginCallback(nodebridge_owner* self) {
+  Registry* r = static_cast<Owner*>(self)->registry.get();
+  // Counted before the caller attaches: CloseCallbacks() either sees this callback (and waits
+  // for it) or the callback sees `closed` (and never attaches).
+  return BeginCallback(r) ? 0 : -1;
 }
 
-void OwnerDetach(nodebridge_owner* self, void* token) {
-  Owner* o = static_cast<Owner*>(self);
-  Registry* r = o->registry.get();
-  uintptr_t t = reinterpret_cast<uintptr_t>(token);
-  if (!token) return;
-  if (t == kTokNoop) {
-    // nothing to undo
-  } else if (t == kTokRestored) {
-    o->tstate.store(PyEval_SaveThread());
-    o->detached.store(true);
-  } else {
-    ForeignAttach* fa = static_cast<ForeignAttach*>(token);
-#if PY_VERSION_HEX >= 0x030F0000
-    if (fa->token) {
-      PyThreadState_Release(fa->token);
-    } else
-#endif
-    {
-      PyThreadState_Clear(fa->mine);
-      PyThreadState_DeleteCurrent();
-      if (fa->prev) PyEval_RestoreThread(fa->prev);
-    }
-    delete fa;
-  }
-  EndCallback(r);
+void OwnerEndCallback(nodebridge_owner* self) {
+  EndCallback(static_cast<Owner*>(self)->registry.get());
 }
 
 int OwnerAddCloseHook(nodebridge_owner* self, nodebridge_close_hook_fn fn, void* data) {
@@ -1019,17 +935,12 @@ PyObject* Interp_new(PyTypeObject* type, PyObject* args, PyObject* kwargs) {
   }
   owner->magic = NODEBRIDGE_OWNER_MAGIC;
   owner->version = NODEBRIDGE_OWNER_VERSION;
-  owner->interp = PyInterpreterState_Get();
-  owner->attach = OwnerAttach;
-  owner->detach = OwnerDetach;
+  owner->begin_callback = OwnerBeginCallback;
+  owner->end_callback = OwnerEndCallback;
   owner->closed = OwnerClosed;
   owner->add_close_hook = OwnerAddCloseHook;
   owner->remove_close_hook = OwnerRemoveCloseHook;
   owner->registry = core->registry;
-#if PY_VERSION_HEX >= 0x030F0000
-  owner->view = PyInterpreterView_FromCurrent();
-  if (!owner->view) PyErr_Clear();  // fall back to PyThreadState_New for other threads
-#endif
   core->owner = owner;
   PublishOwner(owner);
   core->inst->set_host_context(owner);
@@ -1677,7 +1588,7 @@ PyType_Spec NodeObj_spec = {"nodebridge.NodeObject",
 // ---------------------------------------------------------------------------
 // Shut down every still-open NodeInterpreter of this module object (= this Python
 // interpreter), node.exe style. Public as nodebridge.shutdown(timeout=None); the atexit hook
-// calls it as well. Interpreters of other (sub)interpreters are not touched.
+// calls it as well.
 PyObject* ShutdownAll(PyObject* module, double timeout) {
   ModState* st = static_cast<ModState*>(PyModule_GetState(module));
   if (!st || !st->registry) Py_RETURN_NONE;
@@ -1707,9 +1618,8 @@ PyObject* mod_shutdown(PyObject* module, PyObject* args, PyObject* kwargs) {
 
 // atexit hook: a builtin function object created with PyCFunction_New from this static
 // PyMethodDef with the module object as `self`, and handed to atexit.register directly.
-// Every (sub)interpreter that imports nodebridge registers its own (bound to its own module
-// object), and atexit runs it while that interpreter is still fully alive -- before
-// Py_FinalizeEx / Py_EndInterpreter tear it down -- shutting down only its interpreters.
+// The hook is bound to the module object, and atexit runs it while the interpreter is still
+// fully alive -- before Py_FinalizeEx tears it down.
 PyObject* mod_atexit(PyObject* module, PyObject*) {
   PyObject* r = ShutdownAll(module, -1);
   // The interpreter is going away: wait for in-flight JS -> Python callbacks (other threads),
@@ -1737,8 +1647,16 @@ PyMethodDef module_methods[] = {
 
 
 int Module_exec(PyObject* m) {
-  // Works in any (sub)interpreter, including ones with their own GIL: all Python state is
-  // per module object; Node.js is initialised once per process and shared (nodewrapper.cc).
+  // Refuse to load in a subinterpreter. On 3.12+ the Py_mod_multiple_interpreters slot
+  // (NOT_SUPPORTED) already makes isolated subinterpreters reject the import, but legacy
+  // subinterpreters (shared GIL, check_multi_interp_extensions = 0) skip that check, and
+  // older versions have no slot: check here on every version. Other Node.js addons that call
+  // back into Python use PyGILState_* (the main interpreter) and would break otherwise.
+  if (PyInterpreterState_Get() != PyInterpreterState_Main()) {
+    PyErr_SetString(PyExc_ImportError, "nodebridge does not support loading in subinterpreters");
+    return -1;
+  }
+  // Node.js is initialised once per process and shared (nodewrapper.cc).
   ModState* st = static_cast<ModState*>(PyModule_GetState(m));
   if (!st) return -1;
   st->registry = new (std::nothrow) std::shared_ptr<Registry>(std::make_shared<Registry>());
@@ -1807,7 +1725,7 @@ void Module_free(void* m) {
 PyModuleDef_Slot module_slots[] = {
     {Py_mod_exec, reinterpret_cast<void*>(Module_exec)},
 #if PY_VERSION_HEX >= 0x030C0000
-    {Py_mod_multiple_interpreters, Py_MOD_PER_INTERPRETER_GIL_SUPPORTED},
+    {Py_mod_multiple_interpreters, Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED},
 #endif
 #if PY_VERSION_HEX >= 0x030D0000
     {Py_mod_gil, Py_MOD_GIL_NOT_USED},

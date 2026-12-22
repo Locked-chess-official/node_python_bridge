@@ -1,7 +1,6 @@
 """JS -> Python callbacks through the pybridge addon (build/Release/pybridge.node) in Node.js
 environments created by nodebridge: they must land in the Python interpreter that owns the
-environment (also in subinterpreters and on other threads) and fail cleanly once that
-interpreter is finalized. Plus pybridge in a plain node process (no nodebridge).
+environment (also on other threads) and fail cleanly once that interpreter is finalized. Plus pybridge in a plain node process (no nodebridge).
 
 Build the addon first: python -m nodebridge npm run install
 
@@ -28,10 +27,6 @@ load_nodebridge.ensure_import()
 
 import nodebridge  # noqa: E402
 
-try:
-    from concurrent import interpreters  # 3.14+
-except ImportError:
-    interpreters = None
 
 PYBRIDGE = HERE.parent / "build" / "Release" / "pybridge.node"
 FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
@@ -122,111 +117,6 @@ class MainInterpreterTests(unittest.TestCase):
 
 
 @unittest.skipIf(skip_reason(), skip_reason() or "")
-@unittest.skipIf(interpreters is None, "concurrent.interpreters needs Python 3.14+")
-class SubinterpreterTests(unittest.TestCase):
-    def run_in_sub(self, body: str, **share):
-        interp = interpreters.create()
-        self.addCleanup(interp.close)
-        q = interpreters.create_queue()
-        interp.prepare_main(q=q, PB=str(PYBRIDGE), PYCODE=PY_MODULE, SETUP_JS=SETUP_JS, **share)
-        interp.exec(PRELUDE + textwrap.dedent(body))
-        return interp, json.loads(q.get(timeout=60))
-
-    def test_sync_callback_sees_the_subinterpreter(self):
-        interp, r = self.run_in_sub("""
-            import json, threading
-            js = nodebridge.NodeInterpreter()
-            js.set("PB", PB); js.set("PYCODE", PYCODE)
-            owned = js.run(SETUP_JS)
-            iid, ident, v = js.run("ex.who.call(4)").to_python()
-            q.put(json.dumps([owned, iid, ident == threading.get_ident(), v,
-                              js.run("ex.reenter.call()")]))
-            js.close()
-        """)
-        self.assertEqual(r, [True, interp.id, True, 8, 42])
-        self.assertNotEqual(interp.id, interpreters.get_current().id)
-
-    def test_async_callback_on_another_thread_sees_the_subinterpreter(self):
-        interp, r = self.run_in_sub("""
-            import json, threading
-            js = nodebridge.NodeInterpreter()
-            js.set("PB", PB); js.set("PYCODE", PYCODE)
-            js.run(SETUP_JS)
-            res = js.run("Promise.all([ex.who.callAsync(1), ex.who.callAsync(2)])",
-                         await_result=True).to_python()
-            q.put(json.dumps([[iid, ident != threading.get_ident(), v] for iid, ident, v in res]))
-            js.close()
-        """)
-        self.assertEqual(r, [[interp.id, True, 2], [interp.id, True, 4]])
-
-    def test_subinterpreters_in_parallel_threads(self):
-        errors = []
-
-        def work(k):
-            try:
-                interp, r = self.run_in_sub("""
-                    import json
-                    with nodebridge.NodeInterpreter() as js:
-                        js.set("PB", PB); js.set("PYCODE", PYCODE)
-                        js.run(SETUP_JS)
-                        a = js.run(f"ex.who.call({k})").to_python()
-                        b = js.run(f"ex.who.callAsync({k})", await_result=True).to_python()
-                    q.put(json.dumps([a[0], a[2], b[0], b[2]]))
-                """, k=k)
-                assert r == [interp.id, 2 * k, interp.id, 2 * k], r
-            except Exception as e:  # noqa: BLE001
-                errors.append(repr(e))
-
-        threads = [threading.Thread(target=work, args=(k,)) for k in range(4)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        self.assertEqual(errors, [])
-
-    def test_callback_after_the_subinterpreter_is_finalized_raises(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            out = os.path.join(tmp, "out.json")
-            interp = interpreters.create()
-            interp.prepare_main(PB=str(PYBRIDGE), PYCODE=PY_MODULE, SETUP_JS=SETUP_JS, OUT=out)
-            # atexit is LIFO: `late` (registered before nodebridge is imported) runs after
-            # nodebridge's own exit hook has drained the interpreter's environments.
-            interp.exec(textwrap.dedent("""
-                import atexit, json
-
-                def late():
-                    import nodebridge
-                    res = {}
-                    js = nodebridge.NodeInterpreter()
-                    js.set("PB", PB); js.set("PYCODE", PYCODE)
-                    try:
-                        js.run(SETUP_JS)
-                        res["sync"] = "no error"
-                    except nodebridge.JSError as e:
-                        res["sync"] = str(e)
-                    try:
-                        js.run("pb.runPython('x = 1')")
-                        res["again"] = "no error"
-                    except nodebridge.JSError as e:
-                        res["again"] = str(e)
-                    js.close()
-                    with open(OUT, "w") as f:
-                        json.dump(res, f)
-
-                atexit.register(late)
-            """) + PRELUDE + textwrap.dedent("""
-                early = nodebridge.NodeInterpreter()
-                early.set("PB", PB); early.set("PYCODE", PYCODE)
-                early.run(SETUP_JS)
-                early.run("ex.who.call(1)")
-            """))
-            interp.close()
-            res = json.loads(Path(out).read_text())
-            self.assertIn(CLOSED_MESSAGE, res["sync"])
-            self.assertIn(CLOSED_MESSAGE, res["again"])
-
-
-@unittest.skipIf(skip_reason(), skip_reason() or "")
 class PlainNodeTests(unittest.TestCase):
     """pybridge loaded by node.exe itself: embeds Python, PyGILState-based attach."""
 
@@ -308,21 +198,12 @@ INFLIGHT_BODY = textwrap.dedent("""
 class TeardownWithInflightCallAsyncTests(unittest.TestCase):
     ACTIONS = ("dealloc", "gc_other_thread", "shutdown", "close", "atexit")
 
-    def run_child(self, action: str, sub: bool):
+    def run_child(self, action: str):
         with tempfile.TemporaryDirectory() as tmp:
             mark, mark2 = os.path.join(tmp, "py.txt"), os.path.join(tmp, "js.txt")
             src = str(load_nodebridge.package_root())
             values = dict(SRC=src, PB=str(PYBRIDGE), MARK=mark, MARK2=mark2, ACTION=action)
-            if sub:
-                runner = textwrap.dedent("""
-                    from concurrent import interpreters
-                    interp = interpreters.create()
-                    interp.prepare_main(**VALUES)
-                    interp.exec(BODY)
-                    interp.close()   # finalizes the subinterpreter (atexit hooks run here)
-                """)
-            else:
-                runner = "globals().update(VALUES)\nexec(BODY)\n"
+            runner = "globals().update(VALUES)\nexec(BODY)\n"
             code = f"VALUES = {values!r}\nBODY = {INFLIGHT_BODY!r}\n{runner}"
             env = dict(os.environ)
             env.pop("PYTHONPATH", None)
@@ -330,7 +211,7 @@ class TeardownWithInflightCallAsyncTests(unittest.TestCase):
                 p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True,
                                    text=True, timeout=60)
             except subprocess.TimeoutExpired as e:
-                self.fail(f"deadlock: {action} (subinterpreter={sub}) with an in-flight "
+                self.fail(f"deadlock: {action} with an in-flight "
                           f"callAsync did not finish in 60 s\n{e.stdout}\n{e.stderr}")
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertIn("teardown-returned", p.stdout)
@@ -342,13 +223,7 @@ class TeardownWithInflightCallAsyncTests(unittest.TestCase):
     def test_main_interpreter(self):
         for action in self.ACTIONS:
             with self.subTest(action=action):
-                self.run_child(action, sub=False)
-
-    @unittest.skipIf(interpreters is None, "concurrent.interpreters needs Python 3.14+")
-    def test_subinterpreter(self):
-        for action in self.ACTIONS:
-            with self.subTest(action=action):
-                self.run_child(action, sub=True)
+                self.run_child(action)
 
 
 # ---------------------------------------------------------------------------
@@ -440,118 +315,6 @@ class OwnerRecordTrustTests(unittest.TestCase):
         self.assertIn("not a live nodebridge owner record", r["forged"]["error"])
         self.assertIn("not a live nodebridge owner record", r["stale"]["error"])
         self.assertIs(r["live"]["ok"], True)        # adopted the parent's record
-
-
-@unittest.skipIf(skip_reason(), skip_reason() or "")
-@unittest.skipIf(interpreters is None, "concurrent.interpreters needs Python 3.14+")
-class InterpreterCloseTests(unittest.TestCase):
-    """A worker thread of an environment in the main interpreter adopts the owner record of an
-    environment in a subinterpreter S and calls into S while S is closed."""
-
-    def test_close_waits_for_in_flight_callbacks_and_releases_held_objects(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            files = {k: os.path.join(tmp, k) for k in ("started", "done", "released")}
-            code = textwrap.dedent(f"""
-                import json, os, sys, threading, time
-                sys.path.insert(0, {str(load_nodebridge.package_root())!r})
-                import nodebridge
-                from concurrent import interpreters
-                F = {files!r}
-                PB = {str(PYBRIDGE)!r}
-
-                # Python code run (by pybridge, from the worker thread) inside S. No function is
-                # defined there, so nothing but pybridge's reference keeps `keep` alive; its
-                # finalizer (a builtin, no globals) creates F["released"] when it is freed.
-                KEEP = '''
-                import os, weakref
-                keep = type("Keep", (), {{"x": 5}})()
-                weakref.finalize(keep, os.mkdir, %r)
-                ''' % F["released"]
-                FUNCS = '''
-                import time
-                from concurrent import interpreters
-                def slow(started, done):
-                    with open(started, "w") as f:
-                        f.write("1")
-                    time.sleep(1.0)
-                    with open(done, "w") as f:
-                        f.write("1")
-                    return interpreters.get_current().id
-                def fast():
-                    return 2
-                '''
-                WORKER_JS = '''
-                const {{ workerData: wd, parentPort }} = require('worker_threads');
-                Object.defineProperty(globalThis, Symbol.for('nodebridge.owner'),
-                                      {{ value: BigInt(wd.owner) }});
-                const pb = require(wd.PB);
-                const kept = pb.runPython(wd.KEEP).keep;      // proxy: S object held by pybridge
-                const ex = pb.runPython(wd.FUNCS);
-                const r = {{ owned: pb.ownedByNodebridge, before: kept.get('x') }};
-                r.slow = ex.slow.call(wd.F.started, wd.F.done);   // in flight while S closes
-                let n = 0;
-                const t0 = Date.now();
-                for (;;) {{                                   // callbacks during/after close
-                  try {{ ex.fast.call(); n++; }} catch (e) {{ r.fast_error = e.message; break; }}
-                  if (Date.now() - t0 > 30000) {{ r.fast_error = 'never closed'; break; }}
-                }}
-                r.fast_calls = n;
-                for (const [k, f] of [['get', () => kept.get('x')], ['call', () => ex.slow.call()],
-                                      ['run', () => pb.runPython('y = 1')],
-                                      ['release', () => kept.release()]]) {{
-                  try {{ f(); r[k] = 'no error'; }} catch (e) {{ r[k] = e.message; }}
-                }}
-                parentPort.postMessage(r);
-                '''
-
-                sub = interpreters.create()
-                q = interpreters.create_queue()
-                sub.prepare_main(q=q, SRC={str(load_nodebridge.package_root())!r})
-                sub.exec('''
-                import sys
-                sys.path.insert(0, SRC)
-                import nodebridge
-                js_s = nodebridge.NodeInterpreter()
-                q.put(js_s.run("String(globalThis[Symbol.for('nodebridge.owner')])"))
-                ''')
-                owner = q.get(timeout=60)
-                sub_id = sub.id
-
-                closed = {{}}
-                def closer():
-                    t0 = time.monotonic()
-                    while not os.path.exists(F["started"]):
-                        if time.monotonic() - t0 > 60:
-                            closed["error"] = "slow() never started"
-                            return
-                        time.sleep(0.01)
-                    sub.close()                   # atexit hook in S: close, wait, release
-                    closed["done_when_closed"] = os.path.exists(F["done"])
-                    closed["released_when_closed"] = os.path.exists(F["released"])
-                t = threading.Thread(target=closer)
-                t.start()
-
-                js = nodebridge.NodeInterpreter()
-                js.set("WORKER_JS", WORKER_JS)
-                js.set("WD_JSON", json.dumps(dict(PB=PB, owner=owner, KEEP=KEEP, FUNCS=FUNCS, F=F)))
-                r = js.run({LAUNCH_WORKER_JS!r}, await_result=True).to_python()
-                t.join(timeout=60)
-                js.close()
-                r.update(closed, sub_id=sub_id)
-                print(json.dumps(r))
-            """)
-            r = run_python_child(self, code)
-        self.assertNotIn("error", r)
-        self.assertIs(r["owned"], True)
-        self.assertEqual(r["before"], 5)
-        self.assertEqual(r["slow"], r["sub_id"])        # the callback ran in S
-        # S.close() returned only after the in-flight callback had finished ...
-        self.assertIs(r["done_when_closed"], True)
-        # ... and after S's close hook released the object pybridge held (its __del__ ran)
-        self.assertIs(r["released_when_closed"], True)
-        # callbacks during / after the close fail cleanly with a JS error
-        for k in ("fast_error", "get", "call", "run", "release"):
-            self.assertIn(CLOSED_MESSAGE, r[k], k)
 
 
 if __name__ == "__main__":

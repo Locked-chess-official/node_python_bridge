@@ -9,18 +9,19 @@
 #endif
 
 PyAttach::PyAttach(nodebridge_owner* owner) : owner_(owner) {
-    if (owner_) {
-        ok_ = owner_->attach(owner_, &token_) == 0;
-    } else if (Py_IsInitialized()) {
-        gil_ = PyGILState_Ensure();
+    // Inside nodebridge: count the callback first (fails once the interpreter is closed), so
+    // the interpreter cannot start tearing down while this thread uses Python.
+    if (owner_ && owner_->begin_callback(owner_) != 0) return;
+    if (owner_ || Py_IsInitialized()) {
+        gil_ = PyGILState_Ensure();  // the main interpreter
         ok_ = true;
     }
 }
 
 PyAttach::~PyAttach() {
     if (!ok_) return;
-    if (owner_) owner_->detach(owner_, token_);
-    else PyGILState_Release(gil_);
+    PyGILState_Release(gil_);
+    if (owner_) owner_->end_callback(owner_);
 }
 
 std::string FetchPythonError() {

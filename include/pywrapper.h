@@ -42,11 +42,12 @@ struct PyObjectHandle {
 
 // Attaches the calling thread to the Python interpreter that serves a Node.js environment
 // for the scope's lifetime; every Python API call of the addon runs inside one.
-//  * owner != nullptr (environment created by nodebridge, see nodebridge_owner.h): through
-//    the owner record, so the call always lands in the owning (sub)interpreter, re-using the
-//    thread state nodebridge saved when it released the GIL to run JS. Fails (ok() == false)
+//  Both cases attach with PyGILState_Ensure() / PyGILState_Release() (the main interpreter).
+//  * owner != nullptr (environment created by nodebridge, see nodebridge_owner.h): the owner
+//    record counts the callback as in flight (begin_callback) and refuses it (ok() == false)
 //    once that interpreter is finalized / finalizing -- then Python must not be touched.
-//  * owner == nullptr (pybridge loaded by a plain node process): PyGILState_Ensure.
+//  * owner == nullptr (pybridge loaded by a plain node process): attaches only if Python is
+//    initialized.
 class PyAttach {
 public:
     explicit PyAttach(nodebridge_owner* owner);
@@ -56,7 +57,6 @@ public:
     PyAttach& operator=(const PyAttach&) = delete;
 private:
     nodebridge_owner* owner_;
-    void* token_ = nullptr;
     PyGILState_STATE gil_ = PyGILState_UNLOCKED;
     bool ok_ = false;
 };
@@ -74,7 +74,7 @@ struct PyWorkerRefs {
 // Every strong Python reference pybridge holds for one Node.js environment. Shared between the
 // PyBridge and, in a nodebridge environment, the owning interpreter's close hook: when that
 // interpreter exits, the hook (attached, interpreter alive) releases everything still held and
-// marks the store released; later JS use fails before reaching Python (attach() fails), and
+// marks the store released; later JS use fails before reaching Python (begin_callback() fails), and
 // nothing here is DECREF'd twice -- references are always moved out under `mu` before they are
 // released, and released ones are never put back.
 struct PyRefStore {

@@ -1,16 +1,20 @@
-"""nodebridge inside CPython subinterpreters (PEP 734 ``concurrent.interpreters``, 3.14+; the
-private ``_interpreters`` module on 3.13). Each subinterpreter gets its own module state,
-types and atexit hook; with a per-interpreter GIL, their Node.js work runs in parallel.
+"""nodebridge refuses to load in CPython subinterpreters: importing it there fails with
+ImportError. Other Node.js addons that call back into Python use PyGILState_* (always the main
+interpreter), so running nodebridge inside a subinterpreter would break them.
+
+Covered paths:
+  * PEP 734 ``concurrent.interpreters`` (3.14+; isolated, own GIL): CPython itself rejects the
+    extension because of Py_mod_multiple_interpreters = NOT_SUPPORTED (3.12+).
+  * the low-level ``_interpreters`` module (3.13+), with the "isolated" and the "legacy" config
+    (legacy: shared GIL, does not check multi-interpreter support, so the runtime check in the
+    module's exec slot must reject it), and ``_xxsubinterpreters`` (3.10-3.12, legacy semantics).
 
     python test/test_subinterpreters.py -v
 """
 from __future__ import annotations
 
-import os
+import re
 import sys
-import tempfile
-import textwrap
-import threading
 import unittest
 from pathlib import Path
 
@@ -20,7 +24,7 @@ if str(HERE) not in sys.path:
 import load_nodebridge  # noqa: E402
 load_nodebridge.ensure_import()
 
-import nodebridge  # noqa: E402
+import nodebridge  # noqa: E402,F401  (loads fine in the main interpreter)
 
 try:
     from concurrent import interpreters  # 3.14+
@@ -30,162 +34,108 @@ try:
     import _interpreters  # 3.13+
 except ImportError:
     _interpreters = None
+try:
+    import _xxsubinterpreters  # 3.10-3.12
+except ImportError:
+    _xxsubinterpreters = None
 
-PRELUDE = (f"import sys\nsys.path.insert(0, {str(load_nodebridge.package_root())!r})\n"
-           "import nodebridge\n")
-
-BUSY = ("(function busy(n) { const t0 = Date.now(); let s = 0;"
-        " for (let i = 0; i < n; i++) s = (s + i * i) % 1000003;"
-        " return [t0, Date.now(), s]; })")
+IMPORT_CODE = (f"import sys\nsys.path.insert(0, {str(load_nodebridge.package_root())!r})\n"
+               "import nodebridge\n")
 
 
-def busy_iterations() -> int:
-    from test_parallel import calibrate
-    return calibrate()
+def import_error_info(exc) -> tuple[str | None, str]:
+    """(exception type name, message) of the exception raised inside a subinterpreter."""
+    info = getattr(exc, "excinfo", None)          # concurrent.interpreters.ExecutionFailed
+    if info is not None:
+        return info.type.__name__, info.msg
+    if isinstance(exc, dict):                     # older _interpreters.exec result
+        t = exc.get("type")
+        return getattr(t, "__name__", None) or exc.get("__name__"), exc.get("msg", "")
+    t = getattr(exc, "type", None)                # _interpreters.InterpreterError
+    name = getattr(t, "__name__", None) or (t if isinstance(t, str) else None)
+    msg = getattr(exc, "msg", None) or str(exc)
+    if name is None:
+        # 3.10 _xxsubinterpreters.RunFailedError: "<class 'ImportError'>: message"
+        m = re.match(r"<class '([\w.]+)'>: (.*)", str(exc), re.S)
+        if m:
+            name, msg = m.group(1).rsplit(".", 1)[-1], m.group(2)
+    return name, msg
+
+
+class MainInterpreterStillWorksTest(unittest.TestCase):
+    def test_main_interpreter_loads_and_runs(self):
+        with nodebridge.NodeInterpreter() as js:
+            self.assertEqual(js.run("6 * 7"), 42)
 
 
 @unittest.skipIf(interpreters is None, "concurrent.interpreters needs Python 3.14+")
-class SubinterpreterTests(unittest.TestCase):
-    def new_interp(self):
-        interp = interpreters.create()   # isolated: own GIL, check_multi_interp_extensions
+class ConcurrentInterpretersTest(unittest.TestCase):
+    def test_import_in_subinterpreter_raises_importerror(self):
+        interp = interpreters.create()
         self.addCleanup(interp.close)
-        return interp
+        with self.assertRaises(interpreters.ExecutionFailed) as cm:
+            interp.exec(IMPORT_CODE)
+        name, msg = import_error_info(cm.exception)
+        self.assertEqual(name, "ImportError", str(cm.exception))
+        self.assertIn("subinterpreter", msg)
 
-    def test_import_and_run(self):
-        interp = self.new_interp()
-        q = interpreters.create_queue()
-        interp.prepare_main(q=q)
-        interp.exec(PRELUDE + textwrap.dedent("""
-            js = nodebridge.NodeInterpreter()
-            js.run("var x = 6")
-            q.put(js.run("x * 7"))
-            q.put(js.run("import os from 'node:os'; typeof os.platform()"))
+    def test_failed_import_leaves_subinterpreter_usable(self):
+        interp = interpreters.create()
+        self.addCleanup(interp.close)
+        for _ in range(2):                        # a failed import is not cached
+            with self.assertRaises(interpreters.ExecutionFailed):
+                interp.exec(IMPORT_CODE)
+        interp.exec("x = 6 * 7")                  # the subinterpreter still works
+
+    def test_main_interpreter_unaffected_by_failed_subinterpreter_import(self):
+        interp = interpreters.create()
+        self.addCleanup(interp.close)
+        with self.assertRaises(interpreters.ExecutionFailed):
+            interp.exec(IMPORT_CODE)
+        with nodebridge.NodeInterpreter() as js:
+            self.assertEqual(js.run("'ok'"), "ok")
+
+
+@unittest.skipIf(_interpreters is None, "needs the _interpreters module (3.13+)")
+class LowLevelInterpretersTest(unittest.TestCase):
+    def check_rejected(self, config: str):
+        iid = _interpreters.create(config)
+        try:
             try:
-                js.run("throw new TypeError('sub-boom')")
-            except nodebridge.JSError as e:
-                q.put(e.js_name)
-            js.close()
-            q.put(js.closed)
-        """))
-        self.assertEqual(q.get(timeout=60), 42)
-        self.assertEqual(q.get(timeout=60), "string")
-        self.assertEqual(q.get(timeout=60), "TypeError")
-        self.assertIs(q.get(timeout=60), True)
+                err = _interpreters.exec(iid, IMPORT_CODE)
+            except Exception as e:  # noqa: BLE001  (some versions raise instead of returning)
+                err = e
+            self.assertIsNotNone(err, f"{config}: import nodebridge succeeded in a subinterpreter")
+            name, msg = import_error_info(err)
+            self.assertEqual(name, "ImportError", f"{config}: {err!r}")
+            self.assertIn("subinterpreter", msg)
+            # the subinterpreter is still usable afterwards
+            self.assertIsNone(_interpreters.exec(iid, "x = 1"))
+        finally:
+            _interpreters.destroy(iid)
 
-    def test_main_and_subinterpreter_are_independent(self):
-        with nodebridge.NodeInterpreter() as main_js:
-            main_js.run("var who = 'main'")
-            interp = self.new_interp()
-            q = interpreters.create_queue()
-            interp.prepare_main(q=q)
-            interp.exec(PRELUDE + textwrap.dedent("""
-                js = nodebridge.NodeInterpreter()
-                js.run("var who = 'sub'")
-                q.put(js["who"])
-                nodebridge.shutdown()          # only this interpreter's NodeInterpreters
-                q.put(js.closed)
-            """))
-            self.assertEqual(q.get(timeout=60), "sub")
-            self.assertIs(q.get(timeout=60), True)
-            self.assertFalse(main_js.closed)
-            self.assertEqual(main_js["who"], "main")
+    def test_isolated_subinterpreter_rejects_import(self):
+        self.check_rejected("isolated")
 
-    def test_atexit_runs_when_the_subinterpreter_is_closed(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            mark = os.path.join(tmp, "mark.txt")
-            interp = interpreters.create()
-            interp.prepare_main(mark=mark)
-            interp.exec(PRELUDE + textwrap.dedent("""
-                js = nodebridge.NodeInterpreter()
-                js.set('MARK', mark)
-                js.run("const fs = require('fs');"
-                       "setTimeout(() => fs.appendFileSync(MARK, 'timer\\\\n'), 50);"
-                       "process.on('exit', c => fs.appendFileSync(MARK, 'exit-' + c + '\\\\n'))")
-            """))
-            interp.close()                     # Py_EndInterpreter -> atexit -> node.exe-style drain
-            self.assertEqual(Path(mark).read_text(encoding="utf-8").split(), ["timer", "exit-0"])
-
-    def test_subinterpreters_run_js_in_parallel(self):
-        if (os.cpu_count() or 1) < 2:
-            self.skipTest("needs at least 2 CPUs")
-        n = busy_iterations()
-        subs = [self.new_interp() for _ in range(2)]
-        queues = []
-        for sub in subs:
-            q = interpreters.create_queue()
-            queues.append(q)
-            sub.prepare_main(q=q, n=n)
-            sub.exec(PRELUDE + f"js = nodebridge.NodeInterpreter()\nbusy = js.run({BUSY!r})\nbusy(n // 20)\n")
-        barrier = threading.Barrier(2)
-        errors = []
-
-        def work(sub):
-            try:
-                barrier.wait(timeout=30)
-                sub.exec("r = busy(n).to_python(); q.put((r[0], r[1]))")
-            except Exception as e:  # noqa: BLE001
-                errors.append(e)
-
-        threads = [threading.Thread(target=work, args=(s,)) for s in subs]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        self.assertFalse(errors, errors)
-        (s1, e1), (s2, e2) = (q.get(timeout=60) for q in queues)
-        overlap = min(e1, e2) - max(s1, s2)
-        self.assertGreater(overlap, 0.5 * min(e1 - s1, e2 - s2), [(s1, e1), (s2, e2)])
-        for sub in subs:
-            sub.exec("js.close()")
-
-    def test_many_subinterpreters_on_threads(self):
-        errors = []
-
-        def work(k):
-            try:
-                sub = interpreters.create()
-                try:
-                    q = interpreters.create_queue()
-                    sub.prepare_main(q=q, k=k)
-                    sub.exec(PRELUDE + textwrap.dedent("""
-                        with nodebridge.NodeInterpreter() as js:
-                            js.run(f"var k = {k}")
-                            q.put(js.run("k * 2"))
-                    """))
-                    assert q.get(timeout=60) == 2 * k
-                finally:
-                    sub.close()
-            except Exception as e:  # noqa: BLE001
-                errors.append(repr(e))
-
-        threads = [threading.Thread(target=work, args=(k,)) for k in range(4)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        self.assertEqual(errors, [])
+    def test_legacy_subinterpreter_rejects_import(self):
+        self.check_rejected("legacy")
 
 
-@unittest.skipIf(interpreters is not None or _interpreters is None,
-                 "covered by SubinterpreterTests / no _interpreters module")
-class LowLevelSubinterpreterTests(unittest.TestCase):
-    """Python 3.13: the private _interpreters module (isolated config, own GIL by default)."""
+@unittest.skipIf(_xxsubinterpreters is None, "needs _xxsubinterpreters (3.10-3.12)")
+class LegacySubinterpreterTest(unittest.TestCase):
+    """Python 3.10-3.12: _xxsubinterpreters creates legacy subinterpreters (shared GIL)."""
 
-    def test_import_and_run(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            out = os.path.join(tmp, "out.txt")
-            iid = _interpreters.create()
-            try:
-                code = PRELUDE + textwrap.dedent(f"""
-                    with nodebridge.NodeInterpreter() as js:
-                        r = js.run("6 * 7")
-                    open({out!r}, "w").write(str(r))
-                """)
-                err = _interpreters.exec(iid, code)
-                self.assertIsNone(err, err)
-            finally:
-                _interpreters.destroy(iid)
-            self.assertEqual(Path(out).read_text(), "42")
+    def test_import_in_subinterpreter_raises_importerror(self):
+        iid = _xxsubinterpreters.create()
+        try:
+            with self.assertRaises(RuntimeError) as cm:   # _xxsubinterpreters.RunFailedError
+                _xxsubinterpreters.run_string(iid, IMPORT_CODE)
+            name, msg = import_error_info(cm.exception)
+            self.assertEqual(name, "ImportError", repr(cm.exception))
+            self.assertIn("subinterpreter", msg)
+            _xxsubinterpreters.run_string(iid, "x = 1")
+        finally:
+            _xxsubinterpreters.destroy(iid)
 
 
 if __name__ == "__main__":

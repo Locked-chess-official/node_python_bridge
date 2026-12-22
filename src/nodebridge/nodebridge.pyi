@@ -60,7 +60,7 @@ class NodeInterpreter:
 
 def shutdown(timeout: float | None = None) -> None:
     """Shut down every open NodeInterpreter of this Python interpreter node.exe-style
-    (also registered with atexit, per interpreter)."""
+    (also registered with atexit)."""
 
 def node_version() -> str: ...
 

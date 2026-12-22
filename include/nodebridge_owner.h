@@ -1,10 +1,11 @@
 /* nodebridge_owner.h -- C ABI shared by the nodebridge Python extension (Python -> Node.js)
  * and the pybridge Node.js addon (Node.js -> Python).
  *
- * When nodebridge creates a Node.js environment it records which Python interpreter owns it:
- * a nodebridge_owner is published on the environment's global object under
- * Symbol.for(NODEBRIDGE_OWNER_SYMBOL) as a read-only, non-configurable BigInt holding the
- * record's address (a plain v8::External is not readable through Node-API).
+ * When nodebridge creates a Node.js environment it publishes a nodebridge_owner record on the
+ * environment's global object under Symbol.for(NODEBRIDGE_OWNER_SYMBOL) as a read-only,
+ * non-configurable BigInt holding the record's address (a plain v8::External is not readable
+ * through Node-API). nodebridge only runs in the main interpreter, so the owner is always the
+ * main interpreter.
  *
  * Trust: the BigInt is only a lookup key. pybridge never dereferences it directly; it passes
  * it to nodebridge_owner_acquire() (exported by the loaded nodebridge extension module), which
@@ -12,20 +13,18 @@
  * process-wide registry. The reference keeps the record valid until nodebridge_owner_release().
  * A forged or stale value is rejected.
  *
- * pybridge then attaches to Python only through attach()/detach(), so a JS -> Python callback
- * always lands in the owning (sub)interpreter, on whatever thread it runs:
- *   - on the thread currently running the environment it re-attaches that thread's own thread
- *     state (saved when nodebridge released the GIL to run JS), or uses it directly if it is
- *     still attached;
- *   - on any other thread (libuv threadpool, worker threads) it attaches a temporary thread
- *     state of the owning interpreter (PEP 788 PyThreadState_EnsureFromView on 3.15+).
- * Every successful attach() counts as an in-flight callback of the owning interpreter. When
- * that interpreter exits (nodebridge's atexit hook / module free) nodebridge marks it closed,
- * waits -- detached from Python -- until no callback is in flight, then runs the close hooks
- * (with the interpreter alive and attached) so pybridge can release the Python objects it
- * holds. From then on attach() fails (-1) and the caller must not touch Python at all.
+ * A JS -> Python callback attaches to Python itself with PyGILState_Ensure() / releases with
+ * PyGILState_Release(), which target the main interpreter. Before attaching it calls
+ * begin_callback(): that fails (-1) once the interpreter is closed, and otherwise counts the
+ * callback as in flight; after releasing Python it calls end_callback(). When the interpreter
+ * exits (nodebridge's atexit hook / module free) nodebridge marks it closed, waits -- detached
+ * from Python -- until no callback is in flight, then runs the close hooks (with the
+ * interpreter alive and attached) so pybridge can release the Python objects it holds. From
+ * then on begin_callback() fails (-1) and the caller must not touch Python at all.
  *
- * Fields are only ever appended (bump NODEBRIDGE_OWNER_VERSION); readers check the version.
+ * Readers check the version (pybridge requires version >= NODEBRIDGE_OWNER_VERSION).
+ * Version 3 removed the interpreter pointer and replaced attach()/detach() with
+ * begin_callback()/end_callback(); the later fields kept their meaning.
  */
 #ifndef NODEBRIDGE_OWNER_H
 #define NODEBRIDGE_OWNER_H
@@ -34,7 +33,7 @@
 
 #define NODEBRIDGE_OWNER_SYMBOL "nodebridge.owner"
 #define NODEBRIDGE_OWNER_MAGIC 0x4E424F57u /* 'NBOW' */
-#define NODEBRIDGE_OWNER_VERSION 2u
+#define NODEBRIDGE_OWNER_VERSION 3u
 
 /* Exported (C linkage) by the nodebridge extension module. */
 #define NODEBRIDGE_OWNER_ACQUIRE_NAME "nodebridge_owner_acquire"
@@ -56,12 +55,13 @@ typedef void (*nodebridge_close_hook_fn)(void* data);
 struct nodebridge_owner {
   uint32_t magic;   /* NODEBRIDGE_OWNER_MAGIC */
   uint32_t version; /* NODEBRIDGE_OWNER_VERSION */
-  void* interp;     /* PyInterpreterState* of the owning interpreter */
-  /* Attach the calling thread (any thread) to the owning interpreter. Returns 0 and a token
-   * for detach(), or -1 if the interpreter is closed. Nests. */
-  int (*attach)(nodebridge_owner* self, void** token);
-  /* Undo the matching attach() (same thread, LIFO). */
-  void (*detach)(nodebridge_owner* self, void* token);
+  /* --- version 3: no interpreter pointer; attach()/detach() replaced by the two below --- */
+  /* Start a callback (any thread): 0 and counted as in flight, or -1 if the owning
+   * interpreter is closed (then Python must not be touched). Nests. The caller attaches to
+   * Python with PyGILState_Ensure() afterwards and releases it before end_callback(). */
+  int (*begin_callback)(nodebridge_owner* self);
+  /* End a callback started by begin_callback() (same thread), after releasing Python. */
+  void (*end_callback)(nodebridge_owner* self);
   /* Non-zero once the owning interpreter is closed. */
   int (*closed)(nodebridge_owner* self);
   /* --- version 2 --- */
