@@ -400,8 +400,132 @@ def prepare_npm_env(args: list[str]) -> Path | None:
     return exe
 
 
+# ---------------------------------------------------------------------------
+# python pinning: every ``python`` started by the CLI (npm / npx lifecycle scripts, node-gyp,
+# child_process in scripts run by the CLI) is the interpreter running the CLI (sys.executable).
+# ---------------------------------------------------------------------------
+_PY_ENV_RE = re.compile(r"^(python|npm_config_python|npm_package_config_node_gyp_python|"
+                        r"node_gyp_force_python)$", re.I)
+_SHIM_MARKER = "nodebridge-python.txt"
+
+
+def current_python() -> str | None:
+    """The interpreter that runs the CLI, as an executable path usable by child processes."""
+    exe = sys.executable
+    if not exe:
+        return None                      # embedded interpreter without sys.executable
+    p = Path(exe)
+    low = p.name.lower()
+    if _is_win() and (low.startswith("pythonw") or low.startswith("pyw")):
+        # GUI interpreter: prefer the console one beside it, so child output is not lost
+        for alt in (p.with_name("python" + p.name[len("pythonw"):]) if low.startswith("pythonw")
+                    else None, p.with_name("python.exe")):
+            if alt is not None and alt.is_file():
+                p = alt
+                break
+    try:
+        return str(p.resolve())
+    except OSError:
+        return str(p)
+
+
+def _win_shim_arch() -> str:
+    import sysconfig
+    plat = (sysconfig.get_platform() or "").lower()
+    if "arm64" in plat:
+        return "arm64"
+    if plat == "win32":
+        return "x86"
+    return "x64"
+
+
+def _shim_base() -> Path:
+    import tempfile
+    return Path(tempfile.gettempdir()) / "nodebridge-python-shims"
+
+
+def _write_if_changed(path: Path, data: bytes, mode: int | None = None) -> None:
+    try:
+        if path.is_file() and path.read_bytes() == data:
+            return
+    except OSError:
+        pass
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(data)
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def python_shim_dir(python: str) -> Path | None:
+    """Directory with ``python`` / ``python3`` (/ ``py`` on Windows) that run *python*, or None.
+
+    Windows: copies of the shim executables built by setup.py (nodebridge/_pyshim/, kernel32-only, same
+    architecture as this Python) plus nodebridge-python.txt naming *python*. They are real .exe
+    files, so they work for CreateProcess / libuv lookups (npm scripts, node-gyp's execFile,
+    child_process without shell) as well as cmd.exe; the py shim drops the launcher's version
+    switches (``py -3 ...``). A copy of python.exe itself would break virtual environments
+    (sys.prefix would become the shim directory).
+    Unix: ``#!/bin/sh`` scripts that exec *python*.
+    The directory is per interpreter path and per user temp dir; files are rewritten only when
+    their content changed.
+    """
+    import hashlib
+    key = hashlib.sha256(os.path.normcase(python).encode("utf-8")).hexdigest()[:16]
+    d = _shim_base() / key
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        if _is_win():
+            arch = _win_shim_arch()
+            pkg = Path(__file__).resolve().parent / "_pyshim"
+            for name, kind in (("python.exe", "python"), ("python3.exe", "python"), ("py.exe", "py")):
+                src = pkg / f"{kind}_{arch}.exe"
+                if not src.is_file() and arch == "arm64":
+                    src = pkg / f"{kind}_x64.exe"      # ARM64 Windows runs x64 executables
+                _write_if_changed(d / name, src.read_bytes())
+        else:
+            quoted = "'" + python.replace("'", "'\\''") + "'"
+            script = f'#!/bin/sh\nexec {quoted} "$@"\n'.encode("utf-8")
+            for name in ("python", "python3"):
+                _write_if_changed(d / name, script, 0o755)
+        _write_if_changed(d / _SHIM_MARKER, (python + "\n").encode("utf-8"))
+    except OSError as e:
+        print(f"nodebridge: warning: cannot create python shims in {d}: {e}", file=sys.stderr)
+        return None
+    return d
+
+
+def pin_python() -> str | None:
+    """Make child processes of the CLI run this interpreter when they invoke python.
+
+    * NODE_GYP_FORCE_PYTHON and PYTHON are set to the current interpreter, and ambient
+      npm_config_python / npm_package_config_node_gyp_python (any case) are removed: node-gyp
+      (>= 8) tries NODE_GYP_FORCE_PYTHON first, then --python / npm config python, then PYTHON,
+      before py / python3 / python on PATH.
+      NODE_GYP_FORCE_PYTHON comes before --python, so an explicit `--python` is overridden too.
+    * a shim directory is put first on PATH, so ``python``, ``python3`` and ``py`` resolve to the
+      current interpreter even when another python comes first on PATH.
+    Returns the interpreter path, or None if it cannot be determined.
+    """
+    python = current_python()
+    if not python:
+        return None
+    for key in list(os.environ):
+        if _PY_ENV_RE.match(key):
+            del os.environ[key]
+    # NODE_GYP_FORCE_PYTHON is node-gyp's first choice (before --python / npm config python and
+    # PYTHON); npm itself ignores it, so npm >= 11 does not print `Unknown env config "python"`.
+    os.environ["NODE_GYP_FORCE_PYTHON"] = python
+    os.environ["PYTHON"] = python
+    d = python_shim_dir(python)
+    if d is not None:
+        _prepend_path(str(d))
+    return python
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    pin_python()
     if not args:
         if sys.stdin.isatty():
             print(USAGE, file=sys.stderr)

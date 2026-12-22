@@ -26,3 +26,5 @@ compile_commands.json
 .clangd
 src/nodebridge/node/
 src/nodebridge/node.exe
+# python shims compiled by setup.py build_ext from tools/pyshim.c (Windows)
+src/nodebridge/_pyshim/

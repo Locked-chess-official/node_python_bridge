@@ -536,6 +536,107 @@ def link_file(src: Path, dst: Path) -> str | None:
         return None
 
 
+PYSHIM_SRC = ROOT / "tools" / "pyshim.c"
+PYSHIM_DIRNAME = "_pyshim"
+
+
+def _pyshim_current(dst: Path, src: Path) -> bool:
+    try:
+        return dst.is_file() and dst.stat().st_size > 0 and dst.stat().st_mtime >= src.stat().st_mtime
+    except OSError:
+        return False
+
+
+def build_python_shims(dest_pkg: Path, arch: str | None = None) -> list[Path]:
+    """Compile tools/pyshim.c into <dest_pkg>/_pyshim/{python,py}_<arch>.exe (Windows only).
+
+    These tiny (kernel32-only) executables are the ``python.exe`` / ``python3.exe`` / ``py.exe``
+    that `python -m nodebridge` puts first on PATH so child processes run the current interpreter
+    (see python_shim_dir() in nodebridge/__main__.py). Built for the target architecture only
+    (x64 / x86: MSVC cl.exe + link.exe through tools/node_dll.resolve_toolchain; arm64: the same
+    when an ARM64 cl.exe exists, else clang-cl --target=arm64-pc-windows-msvc + lld-link from the
+    VS LLVM tools, with the INCLUDE/LIB environment of vcvarsall <host>_arm64).
+    Never fails the build: when no compiler is found a warning is printed and the CLI falls back
+    to the PYTHON / NODE_GYP_FORCE_PYTHON environment variables.
+    """
+    if not IS_WIN:
+        return []
+    arch = arch or fetch_libnode.target_arch()
+    out_dir = Path(dest_pkg) / PYSHIM_DIRNAME
+    outs = [out_dir / f"python_{arch}.exe", out_dir / f"py_{arch}.exe"]
+    # only the target architecture lives here
+    if out_dir.is_dir():
+        for old in out_dir.glob("*.exe"):
+            if old not in outs:
+                _remove(old)
+    if all(_pyshim_current(o, PYSHIM_SRC) for o in outs):
+        return outs
+    if not PYSHIM_SRC.is_file():
+        print(f"[nodebridge] warning: {PYSHIM_SRC} missing; python shims not built")
+        return []
+    work = ROOT / "build" / "pyshim" / arch
+    work.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tc = None
+    try:
+        tc = node_dll.resolve_toolchain(arch)
+    except Exception as e:  # noqa: BLE001  (NodeDllError or OS errors)
+        if arch == "arm64":
+            # no ARM64 MSVC toolset: clang-cl / lld-link only need the INCLUDE / LIB paths that
+            # vcvarsall <host>_arm64 sets up
+            host = node_dll.host_arch()
+            for inst in node_dll.vs_installations():
+                vc = inst / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat"
+                if vc.is_file() and (inst / "VC" / "Tools" / "Llvm").is_dir():
+                    tc = {"kind": "vcvarsall", "vcvarsall": str(vc),
+                          "arg": node_dll.VCVARS_ARG.get((host, "arm64"), "x64_arm64"), "cl": ""}
+                    break
+        if tc is None:
+            print(f"[nodebridge] warning: no compiler for the python shims ({arch}): {e}")
+            return []
+    if arch == "arm64" and tc["kind"] != "vcvarsall":
+        tc = dict(tc, kind="direct-arm64")
+    lines, log = ["@echo off"], []
+    if tc["kind"] == "vcvarsall":
+        lines += [f'call "{tc["vcvarsall"]}" {tc["arg"]} >nul', "if errorlevel 1 exit /b 101"]
+        cl, link = "cl", "link"
+    else:
+        cl, link = f'"{tc["cl"]}"', f'"{tc["link"]}"'
+    src = f'"{PYSHIM_SRC}"'
+    if arch == "arm64":
+        # The shim imports kernel32 only. With vcvarsall the x64 cl.exe / link.exe are on PATH as
+        # well and cannot produce ARM64 code, so ARM64 always uses clang-cl + lld-link (VS LLVM
+        # tools, on PATH after vcvarsall) with an explicit target; INCLUDE / LIB come from vcvarsall.
+        for kind, define in (("python", ""), ("py", " -DNB_PY_LAUNCHER")):
+            lines += [
+                f'clang-cl --target=arm64-pc-windows-msvc /nologo /O1 /GS-{define} /c {src} /Fo:{kind}.obj',
+                'if errorlevel 1 exit /b 1',
+                f'lld-link /nologo /entry:nb_shim_entry /subsystem:console /nodefaultlib {kind}.obj '
+                f'kernel32.lib /out:{kind}_{arch}.exe',
+                'if errorlevel 1 exit /b 1',
+            ]
+    else:
+        for kind, define in (("python", ""), ("py", " -DNB_PY_LAUNCHER")):
+            lines += [
+                f'{cl} /nologo /O1 /GS- /W3{define} /c {src} /Fo:{kind}.obj',
+                'if errorlevel 1 exit /b 1',
+                f'{link} /nologo /NODEFAULTLIB /ENTRY:nb_shim_entry /SUBSYSTEM:CONSOLE {kind}.obj '
+                f'kernel32.lib /OUT:{kind}_{arch}.exe',
+                'if errorlevel 1 exit /b 1',
+            ]
+    rc, log = node_dll._run_cmd_script(work, tc, lines, "build_pyshim.bat")
+    built = [work / o.name for o in outs]
+    if rc != 0 or not all(b.is_file() for b in built):
+        print(f"[nodebridge] warning: building the python shims ({arch}) failed (exit {rc}); "
+              "`python -m nodebridge` will rely on PYTHON / NODE_GYP_FORCE_PYTHON only")
+        print(log.strip()[-2000:])
+        return []
+    for b, o in zip(built, outs):
+        shutil.copy2(b, o)
+    print(f"[nodebridge] python shims ({arch}): {', '.join(o.name for o in outs)} -> {out_dir}")
+    return outs
+
+
 class NodeBuildExt(build_ext):
     def build_extensions(self):
         node = locate_node()
@@ -605,6 +706,7 @@ class NodeBuildExt(build_ext):
             built = Path(self.get_ext_fullpath(ext.name))
             remove_stale_modules(built.parent, built.name)
             self._ship_runtime(built.parent, in_source=False)
+            build_python_shims(built.parent)
 
     def copy_extensions_to_source(self):
         # `build_ext --inplace` / editable installs: setuptools builds into build/
@@ -613,6 +715,7 @@ class NodeBuildExt(build_ext):
         for ext in self.extensions:
             remove_stale_modules(PKG_SRC, Path(self.get_ext_filename(ext.name)).name)
         self._ship_runtime(PKG_SRC, in_source=True)
+        build_python_shims(PKG_SRC)
 
     def _runtime_files(self, node) -> list[Path]:
         if node.kind != "shared":

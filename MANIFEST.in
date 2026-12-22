@@ -7,6 +7,9 @@ include src/*.cc
 recursive-include src/js *.js
 recursive-include third_party/acorn *
 include src/nodebridge/*.pyi src/nodebridge/py.typed
+include tools/pyshim.c
 # build artifacts / dev links never go into the sdist
 global-exclude *.pyd *.dll *.lib *.exp *.obj *.so *.so.* *.dylib *.pdb
 exclude src/nodebridge/_node_runtime.py
+# python shims are compiled by build_ext (from tools/pyshim.c) into the wheel, never shipped in the sdist
+prune src/nodebridge/_pyshim
