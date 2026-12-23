@@ -110,7 +110,6 @@ class CliPythonEndToEndTest(unittest.TestCase):
 
     def env(self):
         env = load_nodebridge.subprocess_env()
-        env["PYTHONPATH"] = os.pathsep.join([str(ROOT / "src"), env.get("PYTHONPATH", "")]).rstrip(os.pathsep)
         env["PYTHONIOENCODING"] = "utf-8"
         env["PATH"] = str(self.poison) + os.pathsep + env.get("PATH", "")
         if self.other:
