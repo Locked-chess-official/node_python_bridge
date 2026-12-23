@@ -299,13 +299,15 @@ def ship_node_sdk(dest_pkg: Path, node) -> Path | None:
     headers = _sdk_header_map(root)
     npm = root / "deps" / "npm"
     npm_files = _sdk_npm_files(npm) if (npm / "bin" / "npm-cli.js").is_file() else []
+    license_file = root / "LICENSE"
+    has_license = license_file.is_file()
     lib = Path(node.library)
     if lib.suffix.lower() != ".lib":
         alt = lib.parent / "libnode.lib"
         lib = alt if alt.is_file() else lib
     # cache marker lives OUTSIDE the package dir (never shipped in a wheel) and does not
     # contain build-machine paths beyond the source tree root
-    stamp = f"{root}|{node.node_version}|{len(headers)}|{len(npm_files)}"
+    stamp = f"{root}|{node.node_version}|{len(headers)}|{len(npm_files)}|lic={int(has_license)}"
     if IS_WIN:
         stamp += f"|delay-load={_load_delay_load().overlay_fingerprint()}"
     marker = _sdk_marker_path(dest_pkg)
@@ -325,11 +327,13 @@ def ship_node_sdk(dest_pkg: Path, node) -> Path | None:
         _copy_if_changed(lib, sdk / "Release" / "node.lib")
     for src, rel in npm_files:
         _copy_if_changed(src, sdk / "node_modules" / "npm" / rel)
+    if has_license:
+        _copy_if_changed(license_file, sdk / "LICENSE")
     _apply_sdk_delay_load(sdk)
     marker.write_text(stamp, encoding="utf-8")
     print(f"[nodebridge] bundled Node SDK in {sdk}: {len(headers)} headers, "
-          f"{'node.lib' if lib.is_file() else 'no node.lib'}, {len(npm_files)} npm files "
-          f"(from {root})")
+          f"{'node.lib' if lib.is_file() else 'no node.lib'}, {len(npm_files)} npm files, "
+          f"{'LICENSE' if has_license else 'no LICENSE'} (from {root})")
     if not npm_files:
         print(f"[nodebridge] warning: {npm} not found; npm is not bundled")
     return sdk

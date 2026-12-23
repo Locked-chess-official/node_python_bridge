@@ -674,5 +674,45 @@ class InstalledPackageSdkTest(unittest.TestCase):
         self.assertEqual(sdk.npm_env(), {n: str(d) for n in sdk.nodedir_env_names()})
 
 
+class ShipNodeSdkLicenseTest(unittest.TestCase):
+    def test_ship_node_sdk_copies_node_license_when_present(self):
+        import types
+
+        setup_mod = _load_setup()
+        tmp = Path(tempfile.mkdtemp(prefix="nb_sdk_lic_"))
+        try:
+            tree = tmp / "tree"
+            (tree / "src").mkdir(parents=True)
+            (tree / "out" / "Release").mkdir(parents=True)
+            (tree / "common.gypi").write_text("{}\n", encoding="utf-8")
+            (tree / "config.gypi").write_text("{}\n", encoding="utf-8")
+            (tree / "src" / "node.h").write_text("// node\n", encoding="utf-8")
+            (tree / "LICENSE").write_text("Node.js MIT License text\n", encoding="utf-8")
+            fake_lib = tree / "out" / "Release" / "libnode.lib"
+            fake_lib.write_bytes(b"!<arch>\n")
+            node = types.SimpleNamespace(
+                include_dirs=[str(tree / "src")],
+                library=str(fake_lib),
+                node_version="22.23.5",
+                kind="shared",
+            )
+            dest_pkg = tmp / "pkg"
+            dest_pkg.mkdir()
+            sdk = setup_mod.ship_node_sdk(dest_pkg, node)
+            self.assertIsNotNone(sdk)
+            self.assertEqual((sdk / "LICENSE").read_text(encoding="utf-8"), "Node.js MIT License text\n")
+
+            # Removing LICENSE from the tree and re-running regenerates without crashing
+            (tree / "LICENSE").unlink()
+            sdk2 = setup_mod.ship_node_sdk(dest_pkg, node)
+            self.assertIsNotNone(sdk2)
+            self.assertFalse((sdk2 / "LICENSE").exists())
+        finally:
+            marker = setup_mod._sdk_marker_path(tmp / "pkg")
+            if marker.exists():
+                marker.unlink()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
