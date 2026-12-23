@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -286,7 +287,16 @@ def _dir_stamp(d: Path) -> str:
 
 def _is_junction(p: Path) -> bool:
     try:
-        return bool(getattr(os.path, "isjunction", lambda _: False)(p)) or p.is_symlink()
+        isj = getattr(os.path, "isjunction", None)
+        if isj is not None:
+            return bool(isj(p)) or p.is_symlink()
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode):
+            return True
+        tag = getattr(st, "st_reparse_tag", 0)
+        if tag:
+            return tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+        return bool(getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
     except OSError:
         return False
 

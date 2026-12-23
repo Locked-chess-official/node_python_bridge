@@ -260,7 +260,11 @@ class NodeGypFallbackTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("nopt:object hook:nodebridge", r.stdout)
         junction = Path(patched).parent.parent.parent / "node_modules"
-        self.assertTrue(os.path.isjunction(junction))
+        self.assertTrue(dl._is_junction(junction))
+        # Removing the cache tree must unlink the junction without touching npm/node_modules.
+        dl._remove_tree(junction.parent.parent)
+        self.assertFalse(junction.exists())
+        self.assertTrue((npm / "node_modules" / "nopt" / "index.js").is_file())
 
 
 if __name__ == "__main__":
