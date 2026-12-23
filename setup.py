@@ -103,6 +103,33 @@ def _load_sdk_helpers():
         spec.loader.exec_module(_SDK_HELPERS)
     return _SDK_HELPERS
 
+
+_DELAY_LOAD = None
+
+
+def _load_delay_load():
+    """src/nodebridge/_delay_load.py by file path: the Windows SDK delay-load overlay."""
+    global _DELAY_LOAD
+    if _DELAY_LOAD is None:
+        spec = importlib.util.spec_from_file_location("_nodebridge_delay_load_build", PKG_SRC / "_delay_load.py")
+        _DELAY_LOAD = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_DELAY_LOAD)
+    return _DELAY_LOAD
+
+
+def _apply_sdk_delay_load(sdk) -> None:
+    """Windows: common.gypi of the SDK becomes the nodebridge wrapper (Node's own file is kept as
+    common.node.gypi) that adds the delay-load hook libnode.dll -> node.dll -> host exe."""
+    if not IS_WIN or sdk is None:
+        return
+    dl = _load_delay_load()
+    try:
+        if dl.apply_overlay(sdk):
+            print(f"[nodebridge] Node SDK delay-load overlay installed in {Path(sdk) / 'include' / 'node'}")
+    except OSError as e:
+        print(f"[nodebridge] warning: cannot install the delay-load overlay in {sdk}: {e}")
+
+
 BUNDLE_ENV = "NODEBRIDGE_BUNDLE_RUNTIME"
 LEGACY_BUNDLE_ENV = "NODEBRIDGE_BUNDLE_LIBNODE"
 
@@ -279,9 +306,12 @@ def ship_node_sdk(dest_pkg: Path, node) -> Path | None:
     # cache marker lives OUTSIDE the package dir (never shipped in a wheel) and does not
     # contain build-machine paths beyond the source tree root
     stamp = f"{root}|{node.node_version}|{len(headers)}|{len(npm_files)}"
+    if IS_WIN:
+        stamp += f"|delay-load={_load_delay_load().overlay_fingerprint()}"
     marker = _sdk_marker_path(dest_pkg)
     marker.parent.mkdir(parents=True, exist_ok=True)
     if sdk.is_dir() and marker.exists() and marker.read_text(encoding="utf-8") == stamp:
+        _apply_sdk_delay_load(sdk)
         print(f"[nodebridge] Node SDK up to date: {sdk}")
         return sdk
     if sdk.exists():
@@ -295,6 +325,7 @@ def ship_node_sdk(dest_pkg: Path, node) -> Path | None:
         _copy_if_changed(lib, sdk / "Release" / "node.lib")
     for src, rel in npm_files:
         _copy_if_changed(src, sdk / "node_modules" / "npm" / rel)
+    _apply_sdk_delay_load(sdk)
     marker.write_text(stamp, encoding="utf-8")
     print(f"[nodebridge] bundled Node SDK in {sdk}: {len(headers)} headers, "
           f"{'node.lib' if lib.is_file() else 'no node.lib'}, {len(npm_files)} npm files "
@@ -320,7 +351,7 @@ def ship_node_sdk(dest_pkg: Path, node) -> Path | None:
 # "node.lib does not target libnode.dll" error to a warning.
 # ---------------------------------------------------------------------------
 SDK_VALIDATE_ENV = "NODEBRIDGE_SDK_VALIDATE"
-_TREE_SDK_VERSION = "tree-sdk-1"
+_TREE_SDK_VERSION = "tree-sdk-2"   # 2: Windows delay-load overlay in include/node
 
 
 def tree_sdk_wanted(node, env_kind: str, root: Path | None) -> bool:
@@ -453,6 +484,7 @@ def ship_tree_sdk(dest_pkg: Path, node, root: Path) -> dict | None:
 
     how = recorded_how()
     if how:
+        _apply_sdk_delay_load(sdk)
         print(f"[nodebridge] Node SDK (tree) up to date: {sdk}")
         return {**record, "SDK_HEADERS": how}
     headers_dir, how = _tree_headers(root)
@@ -463,6 +495,7 @@ def ship_tree_sdk(dest_pkg: Path, node, root: Path) -> dict | None:
     for cfg, lib in libs:
         (sdk / cfg).mkdir(parents=True, exist_ok=True)
         shutil.copy2(lib, sdk / cfg / "node.lib")          # a copy, never a link
+    _apply_sdk_delay_load(sdk)
     marker.write_text(f"{stamp}\nheaders={how}", encoding="utf-8")
     print(f"[nodebridge] Node SDK from the source tree {root} in {sdk}: headers via {how}, "
           f"{' + '.join(c + '/node.lib' for c, _ in libs)} copied from libnode.lib "

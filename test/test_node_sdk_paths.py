@@ -159,7 +159,8 @@ class SdkPathsTest(unittest.TestCase):
         nbmain.prepare_npm_env(["install", "some-native-addon"])
         vals = {k.lower(): v for k, v in os.environ.items() if "nodedir" in k.lower()}
         from nodebridge import sdk as nbsdk
-        self.assertEqual(vals, {n.lower(): str(self.bundled) for n in nbsdk.nodedir_env_names()})
+        names = {*nbsdk.nodedir_env_names(), nbsdk.NODEDIR_ENV}   # Windows: also npm_config_nodedir
+        self.assertEqual(vals, {n.lower(): str(self.bundled) for n in names})
 
     def test_prepare_npm_env_respects_cli_nodedir(self):
         make_sdk(self.bundled)

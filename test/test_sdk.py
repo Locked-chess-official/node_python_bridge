@@ -487,6 +487,8 @@ class NpmVersionTest(unittest.TestCase):
                         mock.patch.object(sdk, "detect_npm_version", lambda npm_version=None, v=ver: (v, "mock")):
                     nbmain.prepare_npm_env(["install", "native"])
                 got = {k.lower(): v for k, v in os.environ.items() if "nodedir" in k.lower()}
+                if sys.platform == "win32":
+                    names = tuple(dict.fromkeys((*names, OLD)))   # also for node-gyp < 11.4
                 self.assertEqual(got, {n.lower(): str(d) for n in names})
 
 
@@ -541,7 +543,14 @@ class ShipTreeSdkTest(unittest.TestCase):
         self.assertEqual(rec["SDK_TREE"], str(tree))
         self.assertEqual(rec["SDK_TREE_LIBNODE_LIB"], str(tree / "out" / "Release" / "libnode.lib"))
         for n in ("node.h", "node_version.h", "v8.h", "uv.h", "common.gypi", "config.gypi"):
-            self.assertIn("from install.py", (sdk_dir / "include" / "node" / n).read_text(), n)
+            f = sdk_dir / "include" / "node" / n
+            if sys.platform == "win32" and n == "common.gypi":
+                # Windows: common.gypi is the nodebridge delay-load wrapper, Node's own file is
+                # preserved as common.node.gypi
+                from nodebridge import _delay_load as dl
+                self.assertTrue(dl.overlay_current(sdk_dir))
+                f = sdk_dir / "include" / "node" / "common.node.gypi"
+            self.assertIn("from install.py", f.read_text(), n)
         self.assertEqual(sdk.check(sdk_dir), [])
         self.assertFalse((sdk_dir / "node_modules").exists())
 

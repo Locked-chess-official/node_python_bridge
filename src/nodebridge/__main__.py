@@ -388,6 +388,11 @@ def prepare_npm_env(args: list[str]) -> Path | None:
         os.environ["NODE"] = str(exe)
         os.environ["npm_node_execpath"] = str(exe)
     sdk = _npm_nodedir()
+    if _is_win():
+        # Layer 2: an old node-gyp (host-exe-only or UNICODE-broken delay-load hook, or no node.dll
+        # lookup) that npm runs gets replaced by a patched copy, for builds that bypass the SDK
+        # (explicit --nodedir). Builds against the SDK are covered by its overlay (Layer 1).
+        _prepare_node_gyp(find_npm_cli("npm"))
     if sdk is None:
         return exe
     for key in list(os.environ):
@@ -395,9 +400,54 @@ def prepare_npm_env(args: list[str]) -> Path | None:
             del os.environ[key]
     if not _has_nodedir_arg(args):
         from . import sdk as _sdk
-        for name in _sdk.nodedir_env_names():
+        names = list(_sdk.nodedir_env_names())
+        if _is_win() and _sdk.NODEDIR_ENV not in names:
+            # node-gyp < 11.4 (a project's own node_modules/node-gyp) only reads npm_config_nodedir;
+            # npm >= 11 prints a harmless `Unknown env config "nodedir"` warning about it.
+            names.append(_sdk.NODEDIR_ENV)
+        for name in names:
             os.environ[name] = sdk
     return exe
+
+
+_NODE_GYP_ENV_RE = re.compile(r"^npm_config_node_gyp$", re.I)
+NODE_GYP_PATCH_ENV = "NODEBRIDGE_PATCH_NODE_GYP"   # =0 disables the patched node-gyp copy
+
+
+def _env_value(pattern: re.Pattern) -> str | None:
+    for key, value in os.environ.items():
+        if pattern.match(key) and value.strip():
+            return value
+    return None
+
+
+def _prepare_node_gyp(npm_cli) -> Path | None:
+    """Windows: point npm's `node-gyp` script command at a patched copy of npm's node-gyp when its
+    delay-load hook does not resolve libnode.dll / node.dll safely. Returns the node-gyp.js used,
+    or None when nothing was changed. A user-supplied npm_config_node_gyp is respected."""
+    if os.environ.get(NODE_GYP_PATCH_ENV, "").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    if _env_value(_NODE_GYP_ENV_RE) is not None:
+        return None
+    try:
+        from . import _delay_load
+        gyp_dir = _delay_load.npm_node_gyp_dir(npm_cli)
+        if gyp_dir is None:
+            return None
+        hook = gyp_dir / "src" / "win_delay_load_hook.cc"
+        kind = _delay_load.classify_hook(hook.read_text(encoding="utf-8", errors="replace")
+                                         if hook.is_file() else None)
+        if not _delay_load.hook_needs_patch(kind):
+            return None
+        patched = _delay_load.patched_node_gyp(gyp_dir)
+    except Exception:  # noqa: BLE001 -- never let the fallback break npm
+        return None
+    if patched is None:
+        return None
+    for key in [k for k in os.environ if _NODE_GYP_ENV_RE.match(k)]:
+        del os.environ[key]
+    os.environ["npm_config_node_gyp"] = str(patched)
+    return patched
 
 
 # ---------------------------------------------------------------------------
